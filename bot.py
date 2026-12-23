@@ -1712,6 +1712,24 @@ async def get_cached_response_api(prompt: str, system_instruction: Optional[str]
 # a failed /api/chat probe on every single request to an OpenAI-compatible host.
 _TRANSPORT_CACHE: Dict[str, str] = {}
 
+# One shared async HTTP client (connection pooling): reuses TLS connections
+# across AI/search/image calls instead of a fresh handshake per request.
+# Bandwidth + latency win; created lazily inside the running loop.
+_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+_HTTP_CLIENT_LOCK = threading.Lock()
+
+
+def _shared_http_client() -> httpx.AsyncClient:
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.AsyncClient(
+                timeout=90,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60),
+                http2=False,
+            )
+        return _HTTP_CLIENT
+
 
 def _openai_chat_url(endpoint: str) -> str:
     url = _normalize_openai_endpoint(endpoint)
@@ -1991,7 +2009,8 @@ async def call_custom_openai(
             })
         return _reply_from_openai(data), calls
 
-    async with httpx.AsyncClient(timeout=90) as http:
+    http = _shared_http_client()
+    if True:
         text, calls = await _ask(http, sampling["temperature"])
         if not text and not calls:
             print("⚠️ Model returned only thinking. Asking again with thinking off.", flush=True)
@@ -4590,28 +4609,40 @@ async def _ddg_search(query: str) -> List[Dict[str, str]]:
         if not safe_url:
             continue
         try:
-            async with httpx.AsyncClient(timeout=SEARCH_TIMEOUT_SECONDS, follow_redirects=True, max_redirects=3) as http:
-                res = await http.get(safe_url, headers={
-                    "User-Agent": _SEARCH_USER_AGENT,
-                    "Accept": "text/html,application/xhtml+xml",
-                    "Accept-Language": "en-US,en;q=0.9,hi;q=0.7",
-                })
-            if res.status_code >= 400:
-                failures.append(f"{provider} HTTP {res.status_code}")
+            http = _shared_http_client()
+            # Stream with a hard cap: stop downloading after 250KB instead of
+            # pulling the whole search page (wasted egress on every miss).
+            body_bytes = b""
+            status = 0
+            ctype = ""
+            async with http.stream("GET", safe_url, headers={
+                "User-Agent": _SEARCH_USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml",
+                "Accept-Language": "en-US,en;q=0.9,hi;q=0.7",
+            }, follow_redirects=True, timeout=SEARCH_TIMEOUT_SECONDS) as resp:
+                status = resp.status_code
+                ctype = resp.headers.get("content-type", "")
+                async for chunk in resp.aiter_bytes():
+                    body_bytes += chunk
+                    if len(body_bytes) >= 250000:
+                        break
+            res_text = body_bytes.decode("utf-8", errors="ignore")
+            if status >= 400:
+                failures.append(f"{provider} HTTP {status}")
                 continue
-            if "html" not in res.headers.get("content-type", "").lower():
+            if "html" not in ctype.lower():
                 failures.append(f"{provider} returned non-HTML")
                 continue
             received_html = True
             parser = _SearchResultParser()
-            parser.feed(res.text[:250000])
+            parser.feed(res_text[:250000])
             if parser.results:
                 # Keep only unique, public links in case the page repeats sitelinks.
                 unique: Dict[str, Dict[str, str]] = {}
                 for item in parser.results:
                     unique.setdefault(item["url"], item)
                 return list(unique.values())[:SEARCH_MAX_RESULTS]
-            if re.search(r"no results(?: found| for)?|did not match any documents", res.text[:250000], re.IGNORECASE):
+            if re.search(r"no results(?: found| for)?|did not match any documents", res_text[:250000], re.IGNORECASE):
                 valid_empty_results = True
             else:
                 failures.append(f"{provider} returned no parseable results")
@@ -4635,22 +4666,36 @@ async def _fetch_page_text(url: str) -> Tuple[str, str]:
         "User-Agent": _SEARCH_USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5",
     }
-    async with httpx.AsyncClient(timeout=SEARCH_TIMEOUT_SECONDS, follow_redirects=False) as http:
-        current_url = safe_url
-        for _ in range(6):
-            res = await http.get(current_url, headers=headers)
-            if res.status_code not in (301, 302, 303, 307, 308):
-                break
-            location = res.headers.get("location")
-            redirect_url = _public_http_url(urljoin(current_url, location or ""))
-            if not redirect_url:
-                raise RuntimeError("Page redirected to an invalid or private address")
-            current_url = redirect_url
-        else:
-            raise RuntimeError("Too many page redirects")
-    if res.status_code >= 400:
-        raise RuntimeError(f"HTTP {res.status_code}")
-    content_type = res.headers.get("content-type", "").lower()
+    http = _shared_http_client()
+    current_url = safe_url
+    res_status = 0
+    res_ctype = ""
+    res_body = b""
+    for _ in range(6):
+        # Streamed + capped at 200KB: never pull a whole heavy page.
+        async with http.stream("GET", current_url, headers=headers,
+                               follow_redirects=False, timeout=SEARCH_TIMEOUT_SECONDS) as resp:
+            res_status = resp.status_code
+            res_ctype = resp.headers.get("content-type", "")
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location")
+                redirect_url = _public_http_url(urljoin(current_url, location or ""))
+                if not redirect_url:
+                    raise RuntimeError("Page redirected to an invalid or private address")
+                current_url = redirect_url
+                continue
+            buf = b""
+            async for chunk in resp.aiter_bytes():
+                buf += chunk
+                if len(buf) >= 200000:
+                    break
+            res_body = buf
+            break
+    else:
+        raise RuntimeError("Too many page redirects")
+    if res_status >= 400:
+        raise RuntimeError(f"HTTP {res_status}")
+    content_type = (res_ctype or "").lower()
     is_html = "html" in content_type or not content_type
     is_text = is_html or any(kind in content_type for kind in (
         "text/plain", "application/json", "application/xml", "text/xml",
@@ -4658,7 +4703,7 @@ async def _fetch_page_text(url: str) -> Tuple[str, str]:
     ))
     if not is_text:
         raise RuntimeError(f"Unsupported page type: {content_type[:80] or 'unknown'}")
-    body = res.text[:200000]
+    body = res_body.decode("utf-8", errors="ignore")[:200000]
     if not is_html:
         return current_url[:160], body[:12000].strip()
     title_match = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
@@ -5210,31 +5255,32 @@ async def _tool_generate_image(args: Dict[str, Any], chat_id: Optional[int], bot
     if not target:
         return "❌ Image save karne ka safe path nahi mila."
     try:
-        async with httpx.AsyncClient(timeout=120) as http:
-            image_headers = {"Content-Type": "application/json"}
-            if api_key:
-                image_headers["Authorization"] = f"Bearer {api_key}"
-            response = await http.post(
-                base + "/images/generations",
-                headers=image_headers,
-                json={"model": model, "prompt": prompt, "n": 1, "size": "1024x1024"},
-            )
-            if response.status_code >= 400:
-                detail = response.text[:200]
-                return f"❌ Image API error {response.status_code}: {detail}"
-            data = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
-            item = ((data.get("data") or [{}])[0] if isinstance(data, dict) else {})
-            encoded = item.get("b64_json") if isinstance(item, dict) else None
-            remote = item.get("url") if isinstance(item, dict) else None
-            if encoded:
-                target.write_bytes(base64.b64decode(encoded))
-            elif remote and _public_http_url(str(remote)):
-                fetched = await http.get(str(remote))
-                if fetched.status_code >= 400:
-                    return f"❌ Image download fail hua ({fetched.status_code})."
-                target.write_bytes(fetched.content)
-            else:
-                return "❌ Image API ne koi image return nahi ki; kuch claim nahi kar raha."
+        http = _shared_http_client()
+        image_headers = {"Content-Type": "application/json"}
+        if api_key:
+            image_headers["Authorization"] = f"Bearer {api_key}"
+        response = await http.post(
+            base + "/images/generations",
+            headers=image_headers,
+            json={"model": model, "prompt": prompt, "n": 1, "size": "1024x1024"},
+            timeout=120,
+        )
+        if response.status_code >= 400:
+            detail = response.text[:200]
+            return f"❌ Image API error {response.status_code}: {detail}"
+        data = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
+        item = ((data.get("data") or [{}])[0] if isinstance(data, dict) else {})
+        encoded = item.get("b64_json") if isinstance(item, dict) else None
+        remote = item.get("url") if isinstance(item, dict) else None
+        if encoded:
+            target.write_bytes(base64.b64decode(encoded))
+        elif remote and _public_http_url(str(remote)):
+            fetched = await http.get(str(remote), timeout=60)
+            if fetched.status_code >= 400:
+                return f"❌ Image download fail hua ({fetched.status_code})."
+            target.write_bytes(fetched.content)
+        else:
+            return "❌ Image API ne koi image return nahi ki; kuch claim nahi kar raha."
         if not target.exists() or target.stat().st_size < 100:
             return "❌ Image verify nahi ho payi."
         if bot_obj and chat_id and hasattr(bot_obj, "send_photo"):
@@ -9056,7 +9102,7 @@ if __name__ == "__main__":
         )
     # One lightweight ticker delivers reminders created by the scheduling tool.
     job_queue.run_repeating(
-        _scheduled_job_ticker, interval=30, first=15, name="tool_scheduled_jobs",
+        _scheduled_job_ticker, interval=60, first=30, name="tool_scheduled_jobs",
     )
     
     start_config_web_server()
