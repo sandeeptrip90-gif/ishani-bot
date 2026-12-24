@@ -27,7 +27,9 @@ export function AppShell({ children }: { children: ReactNode }) {
       if (groups.data?.ok && groups.data.role) setRole(groups.data.role);
     };
     load();
-    const timer = window.setInterval(load, 60000);
+    // 5 min (was 60s): role/connection rarely change; the 60s poll of
+    // /api/groups + /api/overview was a steady network drip on Render.
+    const timer = window.setInterval(load, 300000);
     return () => {
       active = false;
       window.clearInterval(timer);

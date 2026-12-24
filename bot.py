@@ -7132,10 +7132,18 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
     def _unauthorized(self):
         self._json(401, {"ok": False, "message": "Master access required for this action."})
 
+    _GROUPS_CACHE: Dict[str, Any] = {"at": 0.0, "key": None, "payload": None}
+
     def _api_groups(self):
         session = self._auth()
         if not session:
             return self._unauthorized()
+        cache_key = (session.get("role"), session.get("user_id"),
+                     tuple(sorted(int(x) for x in (session.get("group_ids") or []))))
+        cache = self._GROUPS_CACHE
+        if (cache.get("key") == cache_key and isinstance(cache.get("payload"), dict)
+                and (_time.monotonic() - float(cache.get("at") or 0)) < 60):
+            return self._json(200, cache["payload"])
         ids = session["group_ids"]
         fresh = False
         for group_id in ids:
@@ -7211,7 +7219,7 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             broadcasts.append({k: entry.get(k) for k in ("at", "scope", "sent", "failed")})
             if len(broadcasts) >= 20:
                 break
-        return self._json(200, {
+        payload = {
             "ok": True,
             "role": session["role"],
             "user_id": session.get("user_id"),
@@ -7220,7 +7228,12 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             "groups": groups,
             "broadcasts": broadcasts,
             "alerts": _web_alerts(ids),
-        })
+        }
+        cache = self._GROUPS_CACHE
+        cache["key"] = cache_key
+        cache["payload"] = copy.deepcopy(payload)
+        cache["at"] = _time.monotonic()
+        return self._json(200, payload)
 
     def _api_group_detail(self):
         session = self._auth()
@@ -7438,6 +7451,8 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
         messages.sort(key=lambda item: (item["day"], item["at"]))
         return messages
 
+    _USERS_SCAN_CACHE: Dict[str, Any] = {"at": 0.0, "memory": {}, "extra": []}
+
     def _api_users(self):
         try:
             session = self._auth()
@@ -7445,45 +7460,58 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                 return self._json(403, {"ok": False, "message": "Master owner only."})
             users = dm.user_directory()
             turn_counts = mongo_logger.user_turn_counts(self._admin_ids())
-            # Live Mongo check: every chat:<id> memory doc is a real user too,
-            # even if this process has not synced it into the directory yet.
-            memory = {}
-            for key in mongo_store.state_keys():
-                if key.startswith(mongo_store.CHAT_KEY_PREFIX):
-                    try:
-                        memory[int(str(key).split(":", 1)[1])] = True
-                    except (IndexError, TypeError, ValueError):
-                        continue
-            known_ids = {int(u["user_id"]) for u in users}
-            for uid in sorted(set(memory) - known_ids):
-                record = mongo_store.load_state(mongo_store.chat_state_key(uid))
-                if not isinstance(record, dict):
-                    continue
-                count = 0
-                has_private = has_group = False
-                conv = record.get("conversations")
-                if isinstance(conv, dict):
-                    for scope, entry in conv.items():
-                        if not isinstance(entry, dict):
+            # Live Mongo check (CACHED 120s): every chat:<id> memory doc is a
+            # real user too. Uncached, every dashboard poll downloaded EVERY
+            # unsynced chat document — pure waste. Cache the scan result.
+            cache = self._USERS_SCAN_CACHE
+            scan_fresh = (_time.monotonic() - float(cache.get("at") or 0)) < 120
+            if scan_fresh and isinstance(cache.get("memory"), dict):
+                memory = dict(cache["memory"])
+                extra_users = [dict(u) for u in (cache.get("extra") or [])]
+            else:
+                memory = {}
+                for key in mongo_store.state_keys():
+                    if key.startswith(mongo_store.CHAT_KEY_PREFIX):
+                        try:
+                            memory[int(str(key).split(":", 1)[1])] = True
+                        except (IndexError, TypeError, ValueError):
                             continue
-                        for day_messages in (entry.get("sections") or {}).values():
-                            for msg in day_messages or []:
-                                count += 1
-                                if isinstance(msg, dict) and msg.get("role") == "user":
-                                    if str(scope) == "private":
-                                        has_private = True
-                                    elif str(scope).startswith("group:"):
-                                        has_group = True
-                users.append({
-                    "user_id": uid,
-                    "first_name": str(record.get("name") or record.get("telegram_name") or "User"),
-                    "username": "", "message_count": count, "last_seen": None,
-                    "full_memory": False, "full_memory_since": None,
-                    "full_memory_by": None, "chat_file": None, "last_focus": None,
-                    "role": "user", "started_bot": False, "started_at": None,
-                    "has_private_chat": has_private, "has_group_chat": has_group,
-                    "language_code": "",
-                })
+                known_ids = {int(u["user_id"]) for u in users}
+                extra_users = []
+                for uid in sorted(set(memory) - known_ids):
+                    record = mongo_store.load_state(mongo_store.chat_state_key(uid))
+                    if not isinstance(record, dict):
+                        continue
+                    count = 0
+                    has_private = has_group = False
+                    conv = record.get("conversations")
+                    if isinstance(conv, dict):
+                        for scope, entry in conv.items():
+                            if not isinstance(entry, dict):
+                                continue
+                            for day_messages in (entry.get("sections") or {}).values():
+                                for msg in day_messages or []:
+                                    count += 1
+                                    if isinstance(msg, dict) and msg.get("role") == "user":
+                                        if str(scope) == "private":
+                                            has_private = True
+                                        elif str(scope).startswith("group:"):
+                                            has_group = True
+                    extra_users.append({
+                        "user_id": uid,
+                        "first_name": str(record.get("name") or record.get("telegram_name") or "User"),
+                        "username": "", "message_count": count, "last_seen": None,
+                        "full_memory": False, "full_memory_since": None,
+                        "full_memory_by": None, "chat_file": None, "last_focus": None,
+                        "role": "user", "started_bot": False, "started_at": None,
+                        "has_private_chat": has_private, "has_group_chat": has_group,
+                        "language_code": "",
+                    })
+                cache["at"] = _time.monotonic()
+                cache["memory"] = dict(memory)
+                cache["extra"] = [dict(u) for u in extra_users]
+            known_ids = {int(u["user_id"]) for u in users}
+            users.extend(u for u in extra_users if int(u["user_id"]) not in known_ids)
             chat_state_users = len(memory)
             for user in users:
                 user["logged_turns"] = int(turn_counts.get(int(user["user_id"]), 0))

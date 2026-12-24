@@ -23,8 +23,16 @@ def test_shared_client_singleton():
     check("client not closed", not c1.is_closed)
 
 
+def test_groups_and_users_caches_exist():
+    check("groups response cache present", hasattr(bot.ConfigPageHandler, "_GROUPS_CACHE"))
+    check("users scan cache present", hasattr(bot.ConfigPageHandler, "_USERS_SCAN_CACHE"))
+    check("groups cache empty initially", bot.ConfigPageHandler._GROUPS_CACHE.get("payload") is None)
+    check("users scan cache empty initially", bot.ConfigPageHandler._USERS_SCAN_CACHE.get("memory") == {})
+
+
 def main():
     test_shared_client_singleton()
+    test_groups_and_users_caches_exist()
     print("ALL HTTP EFFICIENCY CHECKS PASSED")
 
 
