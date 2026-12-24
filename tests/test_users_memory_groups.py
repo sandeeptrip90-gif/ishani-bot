@@ -83,17 +83,32 @@ def test_sync_reconciles_users_memory_groups():
     def fake_load(key):
         return copy.deepcopy(store.get(key))
 
+    def fake_load_many(keys, projection):
+        return {k: copy.deepcopy(store[k]) for k in keys if k in store}
+
     def fake_save(key, payload):
         saved[key] = copy.deepcopy(payload)
         store[key] = copy.deepcopy(payload)  # later reads in the same sync see it
         return True
 
     originals = (bot.mongo_store.enabled, bot.mongo_store.state_keys,
-                 bot.mongo_store.load_state, bot.mongo_store.save_state)
+                 bot.mongo_store.load_state, bot.mongo_store.save_state,
+                 getattr(bot.mongo_store, "chat_user_ids", None),
+                 getattr(bot.mongo_store, "load_states_for_keys", None))
     bot.mongo_store.enabled = lambda: True
     bot.mongo_store.state_keys = lambda: sorted(store.keys()) + list(saved.keys())
     bot.mongo_store.load_state = fake_load
     bot.mongo_store.save_state = fake_save
+    def fake_chat_ids():
+        import re as _re
+        out = []
+        for k in list(store.keys()) + list(saved.keys()):
+            m = _re.match(r"^chat:(\d+)$", k)
+            if m:
+                out.append(int(m.group(1)))
+        return sorted(set(out))
+    bot.mongo_store.chat_user_ids = fake_chat_ids
+    bot.mongo_store.load_states_for_keys = fake_load_many
     try:
         with tempfile.TemporaryDirectory() as td:
             dm = make_dm(Path(td), {"users": {
@@ -120,7 +135,8 @@ def test_sync_reconciles_users_memory_groups():
             check("titled silent group kept", dm.get_group(-100888) is not None)
     finally:
         (bot.mongo_store.enabled, bot.mongo_store.state_keys,
-         bot.mongo_store.load_state, bot.mongo_store.save_state) = originals
+         bot.mongo_store.load_state, bot.mongo_store.save_state,
+         bot.mongo_store.chat_user_ids, bot.mongo_store.load_states_for_keys) = originals
 
 
 class FakeTelegramBot:

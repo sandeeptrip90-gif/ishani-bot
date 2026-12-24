@@ -214,19 +214,41 @@ def pending_count() -> int:
         return len(_pending)
 
 
-def load_state(key: str) -> Optional[Any]:
-    """Read one state document. Missing/disabled/failed reads return None."""
+def load_state(key: str, projection: Optional[Dict[str, int]] = None) -> Optional[Any]:
+    """Read one state document. Missing/disabled/failed reads return None.
+
+    projection (e.g. {"payload.name": 1}) fetches only the needed fields —
+    startup sync uses it to avoid downloading every chat history again.
+    """
     collection = _get_collection()
     if collection is None:
         return None
     try:
-        document = collection.find_one({"_id": key})
+        document = collection.find_one({"_id": key}, projection) if projection else collection.find_one({"_id": key})
         if not isinstance(document, dict) or "payload" not in document:
             return None
         return document["payload"]
     except Exception as exc:
         print(f"⚠️ Mongo state load failed [{key}]: {exc}", flush=True)
         return None
+
+
+def load_states_for_keys(keys: List[str], projection: Dict[str, int]) -> Dict[str, Any]:
+    """One find for many keys with projection instead of N full downloads."""
+    if not keys:
+        return {}
+    collection = _get_collection()
+    if collection is None:
+        return {}
+    try:
+        out: Dict[str, Any] = {}
+        for doc in collection.find({"_id": {"$in": list(keys)}}, projection):
+            if isinstance(doc, dict) and "_id" in doc and "payload" in doc:
+                out[str(doc["_id"])] = doc["payload"]
+        return out
+    except Exception as exc:
+        print(f"⚠️ Mongo batch load failed: {exc}", flush=True)
+        return {}
 
 
 def save_state(key: str, payload: Any) -> bool:
@@ -261,6 +283,19 @@ def state_keys() -> List[str]:
     except Exception as exc:
         print(f"⚠️ Mongo state key scan failed: {exc}", flush=True)
         return []
+
+
+import re as _re
+
+_CHAT_KEY_RE = _re.compile(r"^chat:(\d+)$")
+
+
+def chat_user_ids() -> List[int]:
+    """Numeric chat:<id> keys only, without downloading any payloads.
+    distinct() already returns just the _id values (tiny); this filters
+    them locally instead of fetching every chat document."""
+    return [int(m.group(1)) for k in state_keys()
+            for m in [_CHAT_KEY_RE.match(str(k))] if m]
 
 
 def seed_json_file(path: Path, key: str, force: bool = False) -> bool:

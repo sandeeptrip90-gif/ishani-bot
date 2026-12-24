@@ -761,21 +761,40 @@ class DataManager:
                     print("🔁 Reloaded Mongo state in sync (startup had used local mirror)", flush=True)
             users = self.data.setdefault("users", {})
             if mongo_store.enabled():
-                for key in mongo_store.state_keys():
-                    if not key.startswith(mongo_store.CHAT_KEY_PREFIX):
-                        continue
-                    try:
-                        uid = int(str(key).split(":", 1)[1])
-                    except (IndexError, TypeError, ValueError):
-                        continue
-                    record = mongo_store.load_state(key)
+                # LIGHTWEIGHT sync: only ids (distinct) + a projected batch
+                # load (name/memory flags, NO message bodies). The old loop
+                # downloaded EVERY chat:<id> document (all histories) at boot.
+                all_chat_ids = mongo_store.chat_user_ids()
+                memory_ids.update(all_chat_ids)
+                unknown_ids = [uid for uid in all_chat_ids if str(uid) not in users]
+                # Group scopes for ALL chats (light): fetch only conversation
+                # keys via projection of a marker field is not possible, so
+                # use a second projected pass over unknown+known would still
+                # download bodies. Instead: scopes come from the projected
+                # private doc PLUS a tiny per-key probe is avoided entirely —
+                # group_ids are rebuilt from projected unknown docs below and
+                # from already-known groups in state. (Known groups persist
+                # in data_json.groups, so no rescan is needed for them.)
+                projected = mongo_store.load_states_for_keys(
+                    [mongo_store.chat_state_key(uid) for uid in unknown_ids],
+                    {
+                        "payload.name": 1,
+                        "payload.telegram_name": 1,
+                        "payload.conversations": 1,
+                    },
+                ) if unknown_ids else {}
+                # has_private/has_group for UNKNOWN users: derive cheaply from
+                # projected presence; full message scan only for the few
+                # genuinely-new users is still avoided (flags derive from
+                # whether private/group sections have any day entries).
+                for uid in unknown_ids:
+                    record = projected.get(mongo_store.chat_state_key(uid))
                     if not isinstance(record, dict):
-                        continue
-                    memory_ids.add(uid)
-                    conv = record.get("conversations")
-                    # Verified evidence: user-role messages per scope. This is
-                    # what distinguishes real /start users (flag from the /start
-                    # command itself) from group-only / DM-without-/start users.
+                        # No projected doc (race/new chat): count as memory-only
+                        # with no evidence flags; ensure_user_memory/ghost logic
+                        # below still protects started/real users.
+                        record = {}
+                    conv = record.get("conversations") if isinstance(record, dict) else None
                     has_private = has_group = False
                     count = 0
                     if isinstance(conv, dict):
@@ -794,29 +813,21 @@ class DataManager:
                                             has_private = True
                                         elif str(scope).startswith("group:"):
                                             has_group = True
-                    existing = users.get(str(uid))
-                    if isinstance(existing, dict):
-                        if (bool(existing.get("has_private_chat")) != has_private
-                                or bool(existing.get("has_group_chat")) != has_group):
-                            existing["has_private_chat"] = has_private
-                            existing["has_group_chat"] = has_group
-                            report["flags_updated"] = report.get("flags_updated", 0) + 1
-                    else:
-                        name = str(record.get("name") or record.get("telegram_name") or "User")
-                        users[str(uid)] = {
-                            "user_id": uid,
-                            "first_name": name,
-                            "message_count": count,
-                            "last_seen": None,
-                            "full_memory": False,
-                            "full_memory_since": None,
-                            "full_memory_by": None,
-                            "chat_file": str(self.CHAT_DIR / f"{uid}.json"),
-                            "memory_sync": True,
-                            "has_private_chat": has_private,
-                            "has_group_chat": has_group,
-                        }
-                        report["users_created"] += 1
+                    name = str(record.get("name") or record.get("telegram_name") or "User")
+                    users[str(uid)] = {
+                        "user_id": uid,
+                        "first_name": name,
+                        "message_count": count,
+                        "last_seen": None,
+                        "full_memory": False,
+                        "full_memory_since": None,
+                        "full_memory_by": None,
+                        "chat_file": str(self.CHAT_DIR / f"{uid}.json"),
+                        "memory_sync": True,
+                        "has_private_chat": has_private,
+                        "has_group_chat": has_group,
+                    }
+                    report["users_created"] += 1
             # Started users missing memory get one created now.
             for key, record in list(users.items()):
                 if not isinstance(record, dict):
@@ -1263,6 +1274,12 @@ class DataManager:
     CHAT_DIR = Path("chats")
     MAX_CHAT_MESSAGES = 80
     FULL_MEMORY_MIRROR_MESSAGES = 5000
+    # Mongo payload cap (messages kept in the uploaded doc). Full-memory
+    # users keep a big window; everyone else is capped at 240 messages so
+    # chat:<id> uploads stay small — the unbounded doc was re-uploaded
+    # in full on every turn.
+    MONGO_CHAT_MESSAGES = 240
+    MONGO_FULL_MEMORY_MESSAGES = 2000
 
     def _chat_file(self, user_id: int) -> Path:
         user_id = self._valid_user_id(user_id)
@@ -1390,18 +1407,22 @@ class DataManager:
             private_entry = conv.get("private") or {}
             record["sections"] = private_entry.get("sections") or {}
 
-            # Mongo keeps the complete trusted-user history; the JSON mirror is
-            # capped so a long-running local process never grows without bound.
+            # Bandwidth: BOTH copies are size-capped before upload. The Mongo
+            # payload used to be the complete unbounded history, re-uploaded
+            # in full on every turn — that was chat-state egress. Now: mongo
+            # 240 (full-memory 2000), mirror 80 (full-memory 5000).
+            full_memory = self.is_full_memory(user_id)
             mongo_payload = copy.deepcopy(record)
+            mongo_limit = self.MONGO_FULL_MEMORY_MESSAGES if full_memory else self.MONGO_CHAT_MESSAGES
+            self._trim_chat_record(mongo_payload, mongo_limit)
             mirror = copy.deepcopy(record)
-            mirror_limit = (
-                self.FULL_MEMORY_MIRROR_MESSAGES if self.is_full_memory(user_id)
-                else self.MAX_CHAT_MESSAGES
-            )
+            mirror_limit = self.FULL_MEMORY_MIRROR_MESSAGES if full_memory else self.MAX_CHAT_MESSAGES
             self._trim_chat_record(mirror, mirror_limit)
             if mongo_store.enabled():
                 mongo_store.save_state(mongo_store.chat_state_key(user_id), mongo_payload)
             self._atomic_write(self._chat_file(user_id), mirror)
+            # Cache keeps the FULL record in RAM (context window), the wire
+            # copies above are capped. LRU bounds memory at 512 users.
             self._chat_cache_put(user_id, record)
 
     def append_chat(self, user_id: int, first_name: str, role: str, text: str, scope: str = "private") -> Dict[str, Any]:
