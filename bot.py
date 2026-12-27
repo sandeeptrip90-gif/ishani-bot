@@ -6274,6 +6274,15 @@ async def _bot_identity():
         return cached_id, str(_BOT_IDENTITY_CACHE.get("username") or "")
     if not BOT_APP:
         return cached_id, str(_BOT_IDENTITY_CACHE.get("username") or "")
+    # Fast path: PTB already knows its own id/username after init in most
+    # builds — avoid the get_me round-trip entirely when available.
+    fast_id = getattr(BOT_APP.bot, "id", None)
+    fast_name = str(getattr(BOT_APP.bot, "username", "") or "")
+    if fast_id and fast_name:
+        _BOT_IDENTITY_CACHE["id"] = fast_id
+        _BOT_IDENTITY_CACHE["username"] = fast_name
+        _BOT_IDENTITY_CACHE["at"] = _time.monotonic()
+        return fast_id, fast_name
     try:
         me = await BOT_APP.bot.get_me()
         _BOT_IDENTITY_CACHE["id"] = me.id

@@ -36,8 +36,9 @@ def test_bot_identity_cached():
     calls = {"n": 0}
 
     class FakeBot:
-        id = 8380879763
-        username = "IshaniSharmabot"
+        # No fast-path id/username: forces the get_me() path under test.
+        id = None
+        username = ""
 
         async def get_me(self):
             calls["n"] += 1

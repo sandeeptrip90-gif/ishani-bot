@@ -141,6 +141,7 @@ def test_sync_reconciles_users_memory_groups():
 
 class FakeTelegramBot:
     id = 999
+    username = "IshaniSharmabot"
 
     def __init__(self, status):
         self._status = status
@@ -163,6 +164,8 @@ class FakeTelegramBot:
 def test_refresh_sets_bot_is_admin():
     original_app, original_data = bot.BOT_APP, bot.dm.data
     stub_save = bot.dm.save
+    saved_cache = dict(getattr(bot, "_BOT_IDENTITY_CACHE", {}) or {})
+    bot._BOT_IDENTITY_CACHE.update({"id": None, "username": "", "at": 0.0})
     bot.dm.data = {"users": {}, "groups": {"-1007": {"group_id": -1007, "business": {}, "settings": {}}}}
     bot.dm.save = lambda: None
     try:
@@ -179,6 +182,7 @@ def test_refresh_sets_bot_is_admin():
         check("bot_is_admin false for plain member", stats["bot_is_admin"] is False, stats)
     finally:
         bot.BOT_APP, bot.dm.data, bot.dm.save = original_app, original_data, stub_save
+        bot._BOT_IDENTITY_CACHE.update(saved_cache)
 
 
 def test_broadcast_stats_aggregation():
