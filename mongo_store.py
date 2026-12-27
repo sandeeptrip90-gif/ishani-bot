@@ -20,6 +20,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+try:
+    import net_meter
+except Exception:  # metering must never break storage
+    net_meter = None  # type: ignore
+
 _URI_ENV = "MONGODB_URI"
 _DB_ENV = "MONGODB_DB"
 _STATE_COLLECTION_ENV = "MONGODB_STATE_COLLECTION"
@@ -45,12 +50,19 @@ _collection = None
 # keys, at most once per _FLUSH_INTERVAL_S. Rapid bursts collapse into a
 # single network write. flush_state() forces an immediate write (tests,
 # shutdown, dashboard-critical saves).
-_FLUSH_INTERVAL_S = 5.0
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "").strip() or default)
+    except (TypeError, ValueError):
+        return default
+
+
+_FLUSH_INTERVAL_S = _env_float("METRICS_FLUSH_SECONDS", 5.0)
 # Per-key minimum seconds between network writes. data_json is a ~750KB
 # document: at 1s flush under chat load it alone burned ~25-30MB/hour of
-# egress (the steady baseline on the Render graph). 10s caps it at ~5-6x less
+# egress (the steady baseline on the Render graph). 15s caps it further
 # while changes still land well within any user-visible delay.
-_KEY_MIN_INTERVAL_S: Dict[str, float] = {DATA_JSON_KEY: 10.0}
+_KEY_MIN_INTERVAL_S: Dict[str, float] = {DATA_JSON_KEY: _env_float("DATA_FLUSH_SECONDS", 15.0)}
 _MAX_PAYLOAD_CHARS = 8_000_000  # skip absurd payloads instead of uploading them
 _pending: Dict[str, Any] = {}
 _last_written: Dict[str, float] = {}
@@ -115,6 +127,16 @@ def _get_collection():
         return _collection
 
 
+def _meter(dest: str, payload: Any) -> None:
+    if net_meter is None:
+        return
+    try:
+        n = len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8", "ignore"))
+    except Exception:
+        n = 0
+    net_meter.record(dest, bytes_out=n)
+
+
 def _upsert_now(key: str, payload: Any) -> bool:
     """One immediate upsert. Returns False on error; never throws.
 
@@ -154,6 +176,7 @@ def _upsert_now(key: str, payload: Any) -> bool:
             },
             upsert=True,
         )
+        _meter("mongo_state", payload)
         return True
     except Exception as exc:
         print(f"⚠️ Mongo state save failed [{key}]: {exc}", flush=True)
@@ -227,6 +250,7 @@ def load_state(key: str, projection: Optional[Dict[str, int]] = None) -> Optiona
         document = collection.find_one({"_id": key}, projection) if projection else collection.find_one({"_id": key})
         if not isinstance(document, dict) or "payload" not in document:
             return None
+        _meter("mongo_read", document["payload"])
         return document["payload"]
     except Exception as exc:
         print(f"⚠️ Mongo state load failed [{key}]: {exc}", flush=True)
@@ -245,6 +269,7 @@ def load_states_for_keys(keys: List[str], projection: Dict[str, int]) -> Dict[st
         for doc in collection.find({"_id": {"$in": list(keys)}}, projection):
             if isinstance(doc, dict) and "_id" in doc and "payload" in doc:
                 out[str(doc["_id"])] = doc["payload"]
+                _meter("mongo_read", doc["payload"])
         return out
     except Exception as exc:
         print(f"⚠️ Mongo batch load failed: {exc}", flush=True)

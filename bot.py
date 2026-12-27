@@ -47,6 +47,10 @@ from dotenv import load_dotenv
 import mongo_logger
 import mongo_store
 try:
+    import net_meter
+except Exception:
+    net_meter = None  # type: ignore
+try:
     from telethon import TelegramClient, events
     from telethon.sessions import StringSession
 except ImportError:
@@ -1740,14 +1744,44 @@ _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 _HTTP_CLIENT_LOCK = threading.Lock()
 
 
+def _http_dest(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if "duckduckgo" in host or "bing.com" in host:
+        return "web_search"
+    if "openai" in host or "trycloudflare" in host or "ollama" in host or "localhost" in host or "127.0.0.1" in host:
+        return "llm"
+    if "generativelanguage" in host or "googleapis" in host:
+        return "llm"
+    return "http_other"
+
+
 def _shared_http_client() -> httpx.AsyncClient:
     global _HTTP_CLIENT
     with _HTTP_CLIENT_LOCK:
         if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            def _on_request(request):
+                if net_meter is None:
+                    return
+                try:
+                    n = len(request.content or b"")
+                except Exception:
+                    n = 0
+                net_meter.record(_http_dest(str(request.url)), bytes_out=n)
+
+            def _on_response(response):
+                if net_meter is None:
+                    return
+                try:
+                    n = len(response.content or b"")
+                except Exception:
+                    n = 0
+                net_meter.record(_http_dest(str(response.request.url)), bytes_in=n, calls=0)
+
             _HTTP_CLIENT = httpx.AsyncClient(
                 timeout=90,
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60),
                 http2=False,
+                event_hooks={"request": [_on_request], "response": [_on_response]},
             )
         return _HTTP_CLIENT
 
@@ -2470,7 +2504,7 @@ def _merge_missing_persona_keys(remote: Dict[str, Any], local: Dict[str, Any]) -
 
 
 _PERSONA_CACHE: Dict[str, Any] = {"data": None, "at": 0.0}
-_PERSONA_TTL_S = 30.0
+_PERSONA_TTL_S = float(os.environ.get("CACHE_TTL_SECONDS", "60") or 60)
 
 
 def load_persona() -> Dict[str, Any]:
@@ -4305,8 +4339,8 @@ async def _tool_group_admin_status(actor_id: int) -> str:
         # The bot's own admin status (refreshed live just above / in stats).
         bot_admin = stats.get("bot_is_admin")
         try:
-            _me = await BOT_APP.bot.get_me()
-            _member = await BOT_APP.bot.get_chat_member(int(group_id), int(_me.id))
+            _bot_id_mid, _ = await _bot_identity()
+            _member = await BOT_APP.bot.get_chat_member(int(group_id), int(_bot_id_mid))
             bot_admin, _perms, _status = _bot_is_admin_of(_member)
             stats.update({"bot_is_admin": bot_admin, "bot_permissions": _perms,
                           "bot_status": _status})
@@ -6230,6 +6264,26 @@ _BOT_MEMBER_PERMISSIONS = (
 )
 
 
+_BOT_IDENTITY_CACHE: Dict[str, Any] = {"id": None, "username": "", "at": 0.0}
+
+
+async def _bot_identity():
+    """Cached getMe (id+username): get_me() was called per stats refresh."""
+    cached_id = _BOT_IDENTITY_CACHE.get("id")
+    if cached_id and (_time.monotonic() - float(_BOT_IDENTITY_CACHE.get("at") or 0)) < 300:
+        return cached_id, str(_BOT_IDENTITY_CACHE.get("username") or "")
+    if not BOT_APP:
+        return cached_id, str(_BOT_IDENTITY_CACHE.get("username") or "")
+    try:
+        me = await BOT_APP.bot.get_me()
+        _BOT_IDENTITY_CACHE["id"] = me.id
+        _BOT_IDENTITY_CACHE["username"] = str(getattr(me, "username", "") or "")
+        _BOT_IDENTITY_CACHE["at"] = _time.monotonic()
+        return me.id, _BOT_IDENTITY_CACHE["username"]
+    except Exception:
+        return cached_id, str(_BOT_IDENTITY_CACHE.get("username") or "")
+
+
 def _bot_is_admin_of(member) -> Tuple[Optional[bool], Optional[Dict[str, bool]], str]:
     """(is_admin, permissions, status) from a ChatMember for the bot itself."""
     status = getattr(member, "status", None)
@@ -6247,12 +6301,7 @@ async def _refresh_group_stats_async(group_ids: List[int]) -> None:
     """Read real Telegram group stats; never fail the whole dashboard for one group."""
     if not BOT_APP:
         return
-    bot_id = getattr(BOT_APP.bot, "id", None)
-    if not bot_id:
-        try:
-            bot_id = (await BOT_APP.bot.get_me()).id
-        except Exception:
-            bot_id = None
+    bot_id, _ = await _bot_identity()
     for group_id in group_ids:
         record = dm.get_group(group_id)
         if not record:
@@ -6405,24 +6454,11 @@ def _tag_all_batches(template: str, members: List[Dict[str, Any]], group_name: s
 
 
 async def _resolve_bot_username() -> str:
-    """Real bot username for deep links: live get_me, cached. Never hardcoded."""
-    if not BOT_APP:
-        return ""
-    cached = getattr(BOT_APP, "_bot_username", "") or ""
-    if cached:
-        return cached
-    username = str(getattr(BOT_APP.bot, "username", "") or "")
-    if not username:
-        try:
-            username = str((await BOT_APP.bot.get_me()).username or "")
-        except Exception:
-            username = ""
+    """Real bot username for deep links via cached identity. Never hardcoded."""
+    _, username = await _bot_identity()
     if username:
-        try:
-            BOT_APP._bot_username = username
-        except Exception:
-            pass
-    return username
+        return username
+    return str(getattr(BOT_APP.bot, "username", "") or "") if BOT_APP else ""
 
 
 async def _broadcast_group_mentions_async(actor_id: int, group_id: int, message: str,
@@ -6436,12 +6472,7 @@ async def _broadcast_group_mentions_async(actor_id: int, group_id: int, message:
     record = dm.get_group(group_id) or {}
     if not BOT_APP:
         return {"ok": False, "message": "Bot is not connected right now."}
-    bot_id = getattr(BOT_APP.bot, "id", None)
-    if not bot_id:
-        try:
-            bot_id = (await BOT_APP.bot.get_me()).id
-        except Exception:
-            bot_id = None
+    bot_id, _ = await _bot_identity()
     members = _group_tag_targets(record, exclude_ids={bot_id} if bot_id else set())
     if not members:
         return {"ok": False, "message": "No known group members yet — Sync members from Telegram first, ya members ko event se track hone dein."}
@@ -7485,7 +7516,8 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             # real user too. Uncached, every dashboard poll downloaded EVERY
             # unsynced chat document — pure waste. Cache the scan result.
             cache = self._USERS_SCAN_CACHE
-            scan_fresh = (_time.monotonic() - float(cache.get("at") or 0)) < 120
+            scan_ttl = float(os.environ.get("CACHE_TTL_SECONDS", "120") or 120)
+            scan_fresh = (_time.monotonic() - float(cache.get("at") or 0)) < scan_ttl
             if scan_fresh and isinstance(cache.get("memory"), dict):
                 memory = dict(cache["memory"])
                 extra_users = [dict(u) for u in (cache.get("extra") or [])]
@@ -7659,18 +7691,21 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                 except (TypeError, ValueError):
                     return self._json(400, {"ok": False, "message": "Invalid user_id."})
             needle = term.casefold()
-            keys = (
-                [mongo_store.chat_state_key(user_filter)] if user_filter
-                else [key for key in mongo_store.state_keys()
-                      if key.startswith(mongo_store.CHAT_KEY_PREFIX)]
-            )[:500]
+            # Prefer the in-process chat cache (no Mongo download); fall back
+            # to a projected batch load only for cache misses.
+            if user_filter:
+                keys = [mongo_store.chat_state_key(user_filter)]
+            else:
+                keys = [mongo_store.chat_state_key(uid) for uid in mongo_store.chat_user_ids()][:500]
             hits: List[Dict[str, Any]] = []
             for key in keys:
                 try:
                     user_id = int(str(key).split(":", 1)[1])
                 except (IndexError, TypeError, ValueError):
                     continue
-                record = mongo_store.load_state(key)
+                record = dm._chat_cache_get(user_id) if hasattr(dm, "_chat_cache_get") else None
+                if not isinstance(record, dict):
+                    record = mongo_store.load_state(key)
                 if not isinstance(record, dict):
                     record = dm.load_chat(user_id, "User")
                 messages = self._flatten_chat_record(record)
@@ -7880,6 +7915,12 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             return self._api_chat_search()
         if path == "/api/mongo/overview":
             return self._api_mongo_overview()
+        if path == "/api/netstats":
+            session = self._auth()
+            if not session or session["role"] != "master":
+                return self._json(403, {"ok": False, "message": "Master owner only."})
+            stats = net_meter.snapshot() if net_meter is not None else {}
+            return self._json(200, {"ok": True, "destinations": stats})
         if path == "/api/schedule":
             return self._api_schedule()
         if path == "/api/ai/history":
@@ -9004,6 +9045,11 @@ async def post_init(app):
     """Run startup hooks; python-telegram-bot accepts one post_init callback."""
     await capture_bot_app(app)
     await configure_command_menu(app)
+    if net_meter is not None:
+        try:
+            net_meter.log_loop()
+        except Exception:
+            pass
     # Coalescing saver: one background writer for all state keys (bandwidth).
     try:
         if mongo_store.start_saver():
@@ -9077,8 +9123,32 @@ from chat_engine import (
 
 if __name__ == "__main__":
     from telegram.request import HTTPXRequest
-    
-    request = HTTPXRequest(
+
+    class _MeteredHTTPXRequest(HTTPXRequest):
+        """PTB request wrapper that meters Telegram Bot API bytes (no behaviour change)."""
+
+        async def do_request(self, url, method="POST", request_data=None, **kwargs):
+            if net_meter is not None:
+                try:
+                    n_out = 0
+                    if request_data is not None:
+                        fields = getattr(request_data, "fields", None)
+                        if isinstance(fields, dict):
+                            n_out = len(str(fields).encode("utf-8", "ignore"))
+                    net_meter.record("telegram", bytes_out=n_out)
+                except Exception:
+                    pass
+            result = await super().do_request(url, method=method, request_data=request_data, **kwargs)
+            if net_meter is not None:
+                try:
+                    raw = result[1] if isinstance(result, tuple) and len(result) > 1 else result
+                    n_in = len(raw) if isinstance(raw, (bytes, bytearray)) else len(str(raw or "").encode("utf-8", "ignore"))
+                    net_meter.record("telegram", bytes_in=n_in, calls=0)
+                except Exception:
+                    pass
+            return result
+
+    request = _MeteredHTTPXRequest(
         connect_timeout=60,
         read_timeout=60,
         write_timeout=60,
@@ -9151,7 +9221,7 @@ if __name__ == "__main__":
         )
     # One lightweight ticker delivers reminders created by the scheduling tool.
     job_queue.run_repeating(
-        _scheduled_job_ticker, interval=60, first=30, name="tool_scheduled_jobs",
+        _scheduled_job_ticker, interval=max(30, int(float(os.environ.get("POLL_INTERVAL_SECONDS", "60") or 60))), first=30, name="tool_scheduled_jobs",
     )
     
     start_config_web_server()
