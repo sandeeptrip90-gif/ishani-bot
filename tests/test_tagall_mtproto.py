@@ -78,7 +78,9 @@ def test_sync_merges_and_hash_never_leaks():
 
         original_dm, original_fn, original_token = bot.dm, bot._mtproto_participants, bot.TELEGRAM_TOKEN
         original_run = bot._run_bot_coro
+        original_healthy = bot._bot_loop_healthy
         bot.dm = dm
+        bot._bot_loop_healthy = lambda: True  # mocked bridge path below
         try:
             async def fake_participants(api_id, api_hash, bot_token, chat_id):
                 check("sync uses configured api_id", api_id == 999)
@@ -114,6 +116,7 @@ def test_sync_merges_and_hash_never_leaks():
         finally:
             bot.dm, bot._mtproto_participants, bot.TELEGRAM_TOKEN, bot._run_bot_coro = (
                 original_dm, original_fn, original_token, original_run)
+            bot._bot_loop_healthy = original_healthy
 
 
 def test_tagall_button_url_and_send():

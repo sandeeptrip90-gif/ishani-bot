@@ -183,16 +183,19 @@ class DataManager:
         """Load runtime state from Mongo first, seeding it from JSON once."""
         with self._lock:
             if mongo_store.enabled():
-                # Retry: one transient Atlas timeout must not silently switch
-                # the bot to the stale local mirror (later saves then resurrect
-                # deleted/ghost records back into Mongo).
+                # Retry with backoff: Atlas shard timeouts at startup must
+                # NOT silently switch the bot to a fresh/empty mirror state
+                # (that is how "133 started users" vanished from the panel
+                # while Atlas still held 10232 users / 133 started). Keep
+                # retrying up to ~2 minutes; Mongo-wins reload in sync()
+                # below covers any remaining gap once reachable again.
                 remote = None
-                for attempt in range(3):
+                for attempt in range(8):
                     remote = mongo_store.load_state(mongo_store.DATA_JSON_KEY)
                     if isinstance(remote, dict):
                         break
-                    if attempt < 2:
-                        _time.sleep(1)
+                    if attempt < 7:
+                        _time.sleep(min(2 ** attempt, 15))
                 if isinstance(remote, dict):
                     self._loaded_from_mongo = True
                     # Union (never overwrite) local-only users/groups/owners: a run
@@ -746,8 +749,16 @@ class DataManager:
         with self._lock:
             # If startup fell back to the local mirror (Mongo timeout), reload
             # Mongo state now that it is reachable: Mongo wins, local fills gaps.
+            # Retry a few times here too — one slow shard must not leave the
+            # panel on an empty mirror state (the "1 started user" bug).
             if mongo_store.enabled() and not getattr(self, "_loaded_from_mongo", False):
-                remote = mongo_store.load_state(mongo_store.DATA_JSON_KEY)
+                remote = None
+                for attempt in range(4):
+                    remote = mongo_store.load_state(mongo_store.DATA_JSON_KEY)
+                    if isinstance(remote, dict):
+                        break
+                    if attempt < 3:
+                        _time.sleep(min(2 ** attempt, 8))
                 if isinstance(remote, dict):
                     for section in ("users", "groups", "owners"):
                         current = self.data.get(section)
@@ -6545,13 +6556,20 @@ async def _broadcast_group_mentions_async(actor_id: int, group_id: int, message:
                     m = re.search(r"retry after\s+(\d+)", err_text, re.IGNORECASE)
                     if m:
                         retry_after = int(m.group(1))
-                if retry_after is not None and attempt <= 2 and retry_after <= 120:
-                    await asyncio.sleep(min(retry_after, 120) + 1)
+                if retry_after is not None and attempt <= 3 and retry_after <= 300:
+                    await asyncio.sleep(min(retry_after, 300) + 1)
                     continue
                 results.append({"ok": False, "chars": len(chunk),
                                 "error": (f"FloodWait {retry_after}s" if retry_after else err_text[:200])})
                 break
         _progress(sent_ok, index - sent_ok)
+        # Persist progress every 10 chunks so a restart/flood doesn't lose
+        # the whole run; dashboard poll reads it from state.
+        if job_id and index % 10 == 0:
+            try:
+                dm.save()
+            except Exception:
+                pass
         # Pacing: 0.25s keeps large groups under flood limits (was 0.08s,
         # which tripped RetryAfter on 10k-member groups and stalled).
         await asyncio.sleep(0.25)
@@ -6856,7 +6874,9 @@ def _sync_group_members(actor_id: int, group_id: int) -> Dict[str, Any]:
                 "source": "mtproto_sync",
             })
             members[key] = entry
-        record["member_ids"] = existing[-1000:]
+        # Cap raised 1000 -> 20000: the old cap silently dropped ~90% of a
+        # 10k-member group from tag targets ("9997 fetched · 1000 known").
+        record["member_ids"] = existing[-20000:]
         dm.audit("group_members_synced", actor_id, str(group_id),
                  f"fetched={len(humans)} added={added} known={len(record['member_ids'])}")
     # Identities into the users directory (display only; never grants roles).
