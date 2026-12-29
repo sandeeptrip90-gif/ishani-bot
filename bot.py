@@ -47,10 +47,6 @@ from dotenv import load_dotenv
 import mongo_logger
 import mongo_store
 try:
-    import net_meter
-except Exception:
-    net_meter = None  # type: ignore
-try:
     from telethon import TelegramClient, events
     from telethon.sessions import StringSession
 except ImportError:
@@ -183,19 +179,16 @@ class DataManager:
         """Load runtime state from Mongo first, seeding it from JSON once."""
         with self._lock:
             if mongo_store.enabled():
-                # Retry with backoff: Atlas shard timeouts at startup must
-                # NOT silently switch the bot to a fresh/empty mirror state
-                # (that is how "133 started users" vanished from the panel
-                # while Atlas still held 10232 users / 133 started). Keep
-                # retrying up to ~2 minutes; Mongo-wins reload in sync()
-                # below covers any remaining gap once reachable again.
+                # Retry: one transient Atlas timeout must not silently switch
+                # the bot to the stale local mirror (later saves then resurrect
+                # deleted/ghost records back into Mongo).
                 remote = None
-                for attempt in range(8):
+                for attempt in range(3):
                     remote = mongo_store.load_state(mongo_store.DATA_JSON_KEY)
                     if isinstance(remote, dict):
                         break
-                    if attempt < 7:
-                        _time.sleep(min(2 ** attempt, 15))
+                    if attempt < 2:
+                        _time.sleep(1)
                 if isinstance(remote, dict):
                     self._loaded_from_mongo = True
                     # Union (never overwrite) local-only users/groups/owners: a run
@@ -749,16 +742,8 @@ class DataManager:
         with self._lock:
             # If startup fell back to the local mirror (Mongo timeout), reload
             # Mongo state now that it is reachable: Mongo wins, local fills gaps.
-            # Retry a few times here too — one slow shard must not leave the
-            # panel on an empty mirror state (the "1 started user" bug).
             if mongo_store.enabled() and not getattr(self, "_loaded_from_mongo", False):
-                remote = None
-                for attempt in range(4):
-                    remote = mongo_store.load_state(mongo_store.DATA_JSON_KEY)
-                    if isinstance(remote, dict):
-                        break
-                    if attempt < 3:
-                        _time.sleep(min(2 ** attempt, 8))
+                remote = mongo_store.load_state(mongo_store.DATA_JSON_KEY)
                 if isinstance(remote, dict):
                     for section in ("users", "groups", "owners"):
                         current = self.data.get(section)
@@ -776,40 +761,21 @@ class DataManager:
                     print("🔁 Reloaded Mongo state in sync (startup had used local mirror)", flush=True)
             users = self.data.setdefault("users", {})
             if mongo_store.enabled():
-                # LIGHTWEIGHT sync: only ids (distinct) + a projected batch
-                # load (name/memory flags, NO message bodies). The old loop
-                # downloaded EVERY chat:<id> document (all histories) at boot.
-                all_chat_ids = mongo_store.chat_user_ids()
-                memory_ids.update(all_chat_ids)
-                unknown_ids = [uid for uid in all_chat_ids if str(uid) not in users]
-                # Group scopes for ALL chats (light): fetch only conversation
-                # keys via projection of a marker field is not possible, so
-                # use a second projected pass over unknown+known would still
-                # download bodies. Instead: scopes come from the projected
-                # private doc PLUS a tiny per-key probe is avoided entirely —
-                # group_ids are rebuilt from projected unknown docs below and
-                # from already-known groups in state. (Known groups persist
-                # in data_json.groups, so no rescan is needed for them.)
-                projected = mongo_store.load_states_for_keys(
-                    [mongo_store.chat_state_key(uid) for uid in unknown_ids],
-                    {
-                        "payload.name": 1,
-                        "payload.telegram_name": 1,
-                        "payload.conversations": 1,
-                    },
-                ) if unknown_ids else {}
-                # has_private/has_group for UNKNOWN users: derive cheaply from
-                # projected presence; full message scan only for the few
-                # genuinely-new users is still avoided (flags derive from
-                # whether private/group sections have any day entries).
-                for uid in unknown_ids:
-                    record = projected.get(mongo_store.chat_state_key(uid))
+                for key in mongo_store.state_keys():
+                    if not key.startswith(mongo_store.CHAT_KEY_PREFIX):
+                        continue
+                    try:
+                        uid = int(str(key).split(":", 1)[1])
+                    except (IndexError, TypeError, ValueError):
+                        continue
+                    record = mongo_store.load_state(key)
                     if not isinstance(record, dict):
-                        # No projected doc (race/new chat): count as memory-only
-                        # with no evidence flags; ensure_user_memory/ghost logic
-                        # below still protects started/real users.
-                        record = {}
-                    conv = record.get("conversations") if isinstance(record, dict) else None
+                        continue
+                    memory_ids.add(uid)
+                    conv = record.get("conversations")
+                    # Verified evidence: user-role messages per scope. This is
+                    # what distinguishes real /start users (flag from the /start
+                    # command itself) from group-only / DM-without-/start users.
                     has_private = has_group = False
                     count = 0
                     if isinstance(conv, dict):
@@ -828,21 +794,29 @@ class DataManager:
                                             has_private = True
                                         elif str(scope).startswith("group:"):
                                             has_group = True
-                    name = str(record.get("name") or record.get("telegram_name") or "User")
-                    users[str(uid)] = {
-                        "user_id": uid,
-                        "first_name": name,
-                        "message_count": count,
-                        "last_seen": None,
-                        "full_memory": False,
-                        "full_memory_since": None,
-                        "full_memory_by": None,
-                        "chat_file": str(self.CHAT_DIR / f"{uid}.json"),
-                        "memory_sync": True,
-                        "has_private_chat": has_private,
-                        "has_group_chat": has_group,
-                    }
-                    report["users_created"] += 1
+                    existing = users.get(str(uid))
+                    if isinstance(existing, dict):
+                        if (bool(existing.get("has_private_chat")) != has_private
+                                or bool(existing.get("has_group_chat")) != has_group):
+                            existing["has_private_chat"] = has_private
+                            existing["has_group_chat"] = has_group
+                            report["flags_updated"] = report.get("flags_updated", 0) + 1
+                    else:
+                        name = str(record.get("name") or record.get("telegram_name") or "User")
+                        users[str(uid)] = {
+                            "user_id": uid,
+                            "first_name": name,
+                            "message_count": count,
+                            "last_seen": None,
+                            "full_memory": False,
+                            "full_memory_since": None,
+                            "full_memory_by": None,
+                            "chat_file": str(self.CHAT_DIR / f"{uid}.json"),
+                            "memory_sync": True,
+                            "has_private_chat": has_private,
+                            "has_group_chat": has_group,
+                        }
+                        report["users_created"] += 1
             # Started users missing memory get one created now.
             for key, record in list(users.items()):
                 if not isinstance(record, dict):
@@ -1289,12 +1263,6 @@ class DataManager:
     CHAT_DIR = Path("chats")
     MAX_CHAT_MESSAGES = 80
     FULL_MEMORY_MIRROR_MESSAGES = 5000
-    # Mongo payload cap (messages kept in the uploaded doc). Full-memory
-    # users keep a big window; everyone else is capped at 240 messages so
-    # chat:<id> uploads stay small — the unbounded doc was re-uploaded
-    # in full on every turn.
-    MONGO_CHAT_MESSAGES = 240
-    MONGO_FULL_MEMORY_MESSAGES = 2000
 
     def _chat_file(self, user_id: int) -> Path:
         user_id = self._valid_user_id(user_id)
@@ -1422,22 +1390,18 @@ class DataManager:
             private_entry = conv.get("private") or {}
             record["sections"] = private_entry.get("sections") or {}
 
-            # Bandwidth: BOTH copies are size-capped before upload. The Mongo
-            # payload used to be the complete unbounded history, re-uploaded
-            # in full on every turn — that was chat-state egress. Now: mongo
-            # 240 (full-memory 2000), mirror 80 (full-memory 5000).
-            full_memory = self.is_full_memory(user_id)
+            # Mongo keeps the complete trusted-user history; the JSON mirror is
+            # capped so a long-running local process never grows without bound.
             mongo_payload = copy.deepcopy(record)
-            mongo_limit = self.MONGO_FULL_MEMORY_MESSAGES if full_memory else self.MONGO_CHAT_MESSAGES
-            self._trim_chat_record(mongo_payload, mongo_limit)
             mirror = copy.deepcopy(record)
-            mirror_limit = self.FULL_MEMORY_MIRROR_MESSAGES if full_memory else self.MAX_CHAT_MESSAGES
+            mirror_limit = (
+                self.FULL_MEMORY_MIRROR_MESSAGES if self.is_full_memory(user_id)
+                else self.MAX_CHAT_MESSAGES
+            )
             self._trim_chat_record(mirror, mirror_limit)
             if mongo_store.enabled():
                 mongo_store.save_state(mongo_store.chat_state_key(user_id), mongo_payload)
             self._atomic_write(self._chat_file(user_id), mirror)
-            # Cache keeps the FULL record in RAM (context window), the wire
-            # copies above are capped. LRU bounds memory at 512 users.
             self._chat_cache_put(user_id, record)
 
     def append_chat(self, user_id: int, first_name: str, role: str, text: str, scope: str = "private") -> Dict[str, Any]:
@@ -1755,44 +1719,14 @@ _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 _HTTP_CLIENT_LOCK = threading.Lock()
 
 
-def _http_dest(url: str) -> str:
-    host = (urlparse(url).hostname or "").lower()
-    if "duckduckgo" in host or "bing.com" in host:
-        return "web_search"
-    if "openai" in host or "trycloudflare" in host or "ollama" in host or "localhost" in host or "127.0.0.1" in host:
-        return "llm"
-    if "generativelanguage" in host or "googleapis" in host:
-        return "llm"
-    return "http_other"
-
-
 def _shared_http_client() -> httpx.AsyncClient:
     global _HTTP_CLIENT
     with _HTTP_CLIENT_LOCK:
         if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
-            def _on_request(request):
-                if net_meter is None:
-                    return
-                try:
-                    n = len(request.content or b"")
-                except Exception:
-                    n = 0
-                net_meter.record(_http_dest(str(request.url)), bytes_out=n)
-
-            def _on_response(response):
-                if net_meter is None:
-                    return
-                try:
-                    n = len(response.content or b"")
-                except Exception:
-                    n = 0
-                net_meter.record(_http_dest(str(response.request.url)), bytes_in=n, calls=0)
-
             _HTTP_CLIENT = httpx.AsyncClient(
                 timeout=90,
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60),
                 http2=False,
-                event_hooks={"request": [_on_request], "response": [_on_response]},
             )
         return _HTTP_CLIENT
 
@@ -2515,7 +2449,7 @@ def _merge_missing_persona_keys(remote: Dict[str, Any], local: Dict[str, Any]) -
 
 
 _PERSONA_CACHE: Dict[str, Any] = {"data": None, "at": 0.0}
-_PERSONA_TTL_S = float(os.environ.get("CACHE_TTL_SECONDS", "60") or 60)
+_PERSONA_TTL_S = 30.0
 
 
 def load_persona() -> Dict[str, Any]:
@@ -4350,8 +4284,8 @@ async def _tool_group_admin_status(actor_id: int) -> str:
         # The bot's own admin status (refreshed live just above / in stats).
         bot_admin = stats.get("bot_is_admin")
         try:
-            _bot_id_mid, _ = await _bot_identity()
-            _member = await BOT_APP.bot.get_chat_member(int(group_id), int(_bot_id_mid))
+            _me = await BOT_APP.bot.get_me()
+            _member = await BOT_APP.bot.get_chat_member(int(group_id), int(_me.id))
             bot_admin, _perms, _status = _bot_is_admin_of(_member)
             stats.update({"bot_is_admin": bot_admin, "bot_permissions": _perms,
                           "bot_status": _status})
@@ -6275,35 +6209,6 @@ _BOT_MEMBER_PERMISSIONS = (
 )
 
 
-_BOT_IDENTITY_CACHE: Dict[str, Any] = {"id": None, "username": "", "at": 0.0}
-
-
-async def _bot_identity():
-    """Cached getMe (id+username): get_me() was called per stats refresh."""
-    cached_id = _BOT_IDENTITY_CACHE.get("id")
-    if cached_id and (_time.monotonic() - float(_BOT_IDENTITY_CACHE.get("at") or 0)) < 300:
-        return cached_id, str(_BOT_IDENTITY_CACHE.get("username") or "")
-    if not BOT_APP:
-        return cached_id, str(_BOT_IDENTITY_CACHE.get("username") or "")
-    # Fast path: PTB already knows its own id/username after init in most
-    # builds — avoid the get_me round-trip entirely when available.
-    fast_id = getattr(BOT_APP.bot, "id", None)
-    fast_name = str(getattr(BOT_APP.bot, "username", "") or "")
-    if fast_id and fast_name:
-        _BOT_IDENTITY_CACHE["id"] = fast_id
-        _BOT_IDENTITY_CACHE["username"] = fast_name
-        _BOT_IDENTITY_CACHE["at"] = _time.monotonic()
-        return fast_id, fast_name
-    try:
-        me = await BOT_APP.bot.get_me()
-        _BOT_IDENTITY_CACHE["id"] = me.id
-        _BOT_IDENTITY_CACHE["username"] = str(getattr(me, "username", "") or "")
-        _BOT_IDENTITY_CACHE["at"] = _time.monotonic()
-        return me.id, _BOT_IDENTITY_CACHE["username"]
-    except Exception:
-        return cached_id, str(_BOT_IDENTITY_CACHE.get("username") or "")
-
-
 def _bot_is_admin_of(member) -> Tuple[Optional[bool], Optional[Dict[str, bool]], str]:
     """(is_admin, permissions, status) from a ChatMember for the bot itself."""
     status = getattr(member, "status", None)
@@ -6321,7 +6226,12 @@ async def _refresh_group_stats_async(group_ids: List[int]) -> None:
     """Read real Telegram group stats; never fail the whole dashboard for one group."""
     if not BOT_APP:
         return
-    bot_id, _ = await _bot_identity()
+    bot_id = getattr(BOT_APP.bot, "id", None)
+    if not bot_id:
+        try:
+            bot_id = (await BOT_APP.bot.get_me()).id
+        except Exception:
+            bot_id = None
     for group_id in group_ids:
         record = dm.get_group(group_id)
         if not record:
@@ -6474,33 +6384,43 @@ def _tag_all_batches(template: str, members: List[Dict[str, Any]], group_name: s
 
 
 async def _resolve_bot_username() -> str:
-    """Real bot username for deep links via cached identity. Never hardcoded."""
-    _, username = await _bot_identity()
+    """Real bot username for deep links: live get_me, cached. Never hardcoded."""
+    if not BOT_APP:
+        return ""
+    cached = getattr(BOT_APP, "_bot_username", "") or ""
+    if cached:
+        return cached
+    username = str(getattr(BOT_APP.bot, "username", "") or "")
+    if not username:
+        try:
+            username = str((await BOT_APP.bot.get_me()).username or "")
+        except Exception:
+            username = ""
     if username:
-        return username
-    return str(getattr(BOT_APP.bot, "username", "") or "") if BOT_APP else ""
+        try:
+            BOT_APP._bot_username = username
+        except Exception:
+            pass
+    return username
 
 
 async def _broadcast_group_mentions_async(actor_id: int, group_id: int, message: str,
-                                          button_text: str, button_url: str,
-                                          job_id: Optional[str] = None) -> Dict[str, Any]:
+                                          button_text: str, button_url: str) -> Dict[str, Any]:
     """Spec tag-all: {mention} template + auto-split + inline button.
 
     Targets: member_ids ∪ known_members ∪ owner/operator, deduped, bot
     excluded. Button URL defaults server-side to the bot deep link when
     the operator leaves it blank.
-
-    Runs as a background job (job_id set): progress is written into the
-    job record after every chunk so the dashboard can poll it. The HTTP
-    call returns immediately (202) — 10k members = ~125 chunks cannot fit
-    in any sane bridge timeout, which was the "Telegram send timed out" bug.
-    Flood waits (RetryAfter) are honoured with a capped retry, and pacing
-    is 0.25s/chunk so large groups don't trip Telegram rate limits.
     """
     record = dm.get_group(group_id) or {}
     if not BOT_APP:
         return {"ok": False, "message": "Bot is not connected right now."}
-    bot_id, _ = await _bot_identity()
+    bot_id = getattr(BOT_APP.bot, "id", None)
+    if not bot_id:
+        try:
+            bot_id = (await BOT_APP.bot.get_me()).id
+        except Exception:
+            bot_id = None
     members = _group_tag_targets(record, exclude_ids={bot_id} if bot_id else set())
     if not members:
         return {"ok": False, "message": "No known group members yet — Sync members from Telegram first, ya members ko event se track hone dein."}
@@ -6514,89 +6434,26 @@ async def _broadcast_group_mentions_async(actor_id: int, group_id: int, message:
             return {"ok": False, "message": "Bot username resolve nahi hua — button URL manually dein."}
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(button_text, url=button_url)]])
     chunks = _tag_all_batches(message, members, group_name)
-
-    def _progress(sent_chunks: int, failed_chunks: int) -> None:
-        if not job_id:
-            return
-        try:
-            jobs = dm.data.setdefault("tagall_jobs", {})
-            job = jobs.get(job_id) if isinstance(jobs, dict) else None
-            if isinstance(job, dict):
-                job["sent_chunks"] = sent_chunks
-                job["failed_chunks"] = failed_chunks
-                job["total_chunks"] = len(chunks)
-                job["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        except Exception:
-            pass
-
     results = []
-    sent_ok = 0
-    for index, chunk in enumerate(chunks, 1):
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                sent = await BOT_APP.bot.send_message(
-                    chat_id=group_id, text=chunk, parse_mode="HTML", reply_markup=keyboard
-                )
-                results.append({"ok": True, "message_id": getattr(sent, "message_id", None),
-                                "chars": len(chunk)})
-                sent_ok += 1
-                break
-            except Exception as e:
-                err_text = str(e)
-                retry_after = None
-                try:
-                    from telegram.error import RetryAfter as _RetryAfter
-                    if isinstance(e, _RetryAfter):
-                        retry_after = int(getattr(e, "retry_after", 0) or 0)
-                except Exception:
-                    pass
-                if retry_after is None and "retry after" in err_text.lower():
-                    m = re.search(r"retry after\s+(\d+)", err_text, re.IGNORECASE)
-                    if m:
-                        retry_after = int(m.group(1))
-                if retry_after is not None and attempt <= 3 and retry_after <= 300:
-                    await asyncio.sleep(min(retry_after, 300) + 1)
-                    continue
-                results.append({"ok": False, "chars": len(chunk),
-                                "error": (f"FloodWait {retry_after}s" if retry_after else err_text[:200])})
-                break
-        _progress(sent_ok, index - sent_ok)
-        # Persist progress every 10 chunks so a restart/flood doesn't lose
-        # the whole run; dashboard poll reads it from state.
-        if job_id and index % 10 == 0:
-            try:
-                dm.save()
-            except Exception:
-                pass
-        # Pacing: 0.25s keeps large groups under flood limits (was 0.08s,
-        # which tripped RetryAfter on 10k-member groups and stalled).
-        await asyncio.sleep(0.25)
+    for chunk in chunks:
+        try:
+            sent = await BOT_APP.bot.send_message(
+                chat_id=group_id, text=chunk, parse_mode="HTML", reply_markup=keyboard
+            )
+            results.append({"ok": True, "message_id": getattr(sent, "message_id", None),
+                            "chars": len(chunk)})
+        except Exception as e:
+            results.append({"ok": False, "chars": len(chunk), "error": str(e)[:200]})
+        await asyncio.sleep(0.08)
+    sent_ok = sum(1 for item in results if item.get("ok"))
     # Mentions per chunk are reconstructible: success means all targets tagged.
     total_sent = len(members) if sent_ok == len(results) else 0
     dm.audit("group_mentions_broadcast", actor_id, str(group_id),
-             f"tagged={total_sent}/{len(members)} messages={len(results)} ok={sent_ok}")
-    final = {"ok": sent_ok == len(results), "group_id": group_id,
-             "known_members": len(members), "tagged": total_sent,
-             "mentioned": total_sent, "messages": len(results),
-             "batches": results, "button_url": button_url}
-    if job_id:
-        try:
-            jobs = dm.data.setdefault("tagall_jobs", {})
-            job = jobs.get(job_id) if isinstance(jobs, dict) else None
-            if isinstance(job, dict):
-                job.update({
-                    "status": "done" if final["ok"] else "done_with_errors",
-                    "tagged": total_sent, "sent_chunks": sent_ok,
-                    "failed_chunks": len(results) - sent_ok,
-                    "total_chunks": len(chunks),
-                    "updated_at": datetime.now().isoformat(timespec="seconds"),
-                })
-                dm.save()
-        except Exception:
-            pass
-    return final
+             f"tagged={total_sent}/{len(members)} messages={len(results)}")
+    return {"ok": sent_ok == len(results), "group_id": group_id,
+            "known_members": len(members), "tagged": total_sent,
+            "mentioned": total_sent, "messages": len(results),
+            "batches": results, "button_url": button_url}
 
 
 async def _broadcast_users_async(actor_id: int,
@@ -6653,85 +6510,10 @@ def _broadcast_timeout(target_count: int) -> float:
     return max(60.0, min(900.0, 60.0 + 1.2 * max(0, int(target_count or 0))))
 
 
-def _start_tagall_job(actor_id: int, group_id: int, message: str,
-                      button_text: str, button_url: str) -> Optional[str]:
-    """Launch tag-all in the bot loop as a background job. Returns job_id.
-
-    The HTTP handler must never wait for 100+ chunk sends: it creates the
-    job record, schedules the coroutine, and returns 202 immediately.
-    The dashboard polls GET /api/groups/{id}/tag-all/status?job_id=...
-    """
-    if not BOT_APP or not _bot_loop_healthy():
-        return None
-    job_id = secrets.token_hex(8)
-    jobs = dm.data.setdefault("tagall_jobs", {})
-    if not isinstance(jobs, dict):
-        jobs = dm.data["tagall_jobs"] = {}
-    jobs[job_id] = {
-        "id": job_id, "group_id": int(group_id), "actor_id": int(actor_id),
-        "status": "running", "tagged": 0, "sent_chunks": 0, "failed_chunks": 0,
-        "total_chunks": 0, "created_at": datetime.now().isoformat(timespec="seconds"),
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    # Keep only the newest 20 jobs (memory + Mongo doc stay bounded).
-    for old_id in list(jobs.keys())[:-20]:
-        jobs.pop(old_id, None)
-    dm.save()
-
-    async def _run():
-        try:
-            await _broadcast_group_mentions_async(
-                actor_id, group_id, message, button_text, button_url, job_id=job_id)
-        except Exception as e:
-            try:
-                job = (dm.data.get("tagall_jobs") or {}).get(job_id)
-                if isinstance(job, dict):
-                    job["status"] = "error"
-                    job["error"] = str(e)[:300]
-                    job["updated_at"] = datetime.now().isoformat(timespec="seconds")
-                    dm.save()
-            except Exception:
-                pass
-
-    try:
-        asyncio.run_coroutine_threadsafe(_run(), BOT_LOOP)
-    except Exception:
-        return None
-    return job_id
-
-
-def _get_tagall_job(job_id: str) -> Optional[Dict[str, Any]]:
-    jobs = dm.data.get("tagall_jobs") or {}
-    job = jobs.get(job_id) if isinstance(jobs, dict) else None
-    return dict(job) if isinstance(job, dict) else None
-
-
-def _bot_loop_healthy() -> bool:
-    """True when BOT_LOOP exists, is running, and accepts callbacks."""
-    loop = BOT_LOOP
-    if not BOT_APP or loop is None:
-        return False
-    try:
-        if loop.is_closed() or not loop.is_running():
-            return False
-    except Exception:
-        return False
-    return True
-
-
 def _run_bot_coro(coro, timeout: float = 45):
-    """Bridge the HTTP thread to the bot's asyncio loop.
-
-    Fails FAST (no 45s hang) when the loop is dead/stale — e.g. after a
-    restart the captured loop reference can be closed while BOT_APP still
-    points at the old app. Callers get None immediately instead of a
-    misleading long timeout.
-    """
-    if not BOT_APP or not _bot_loop_healthy():
-        try:
-            coro.close()
-        except Exception:
-            pass
+    """Bridge the HTTP thread to the bot's asyncio loop."""
+    if not BOT_APP or not BOT_LOOP:
+        coro.close()
         return None
     future = None
     try:
@@ -6819,11 +6601,6 @@ def _sync_group_members(actor_id: int, group_id: int) -> Dict[str, Any]:
     bot_id = None
     if BOT_APP:
         bot_id = getattr(BOT_APP.bot, "id", None)
-    # Fail fast with the REAL reason when the bot loop is dead, instead of
-    # burning the full bridge timeout and blaming "reachable nahi".
-    if not _bot_loop_healthy():
-        return {"ok": False, "code": 503,
-                "message": "Bot loop abhi ready nahi hai (restart ke baad kuch second wait karein) — phir Sync dabayein."}
     try:
         # MTProto fetch of a large group takes longer than the 45s bridge:
         # give sync a 240s budget (frontend allows 300s for this call).
@@ -6840,8 +6617,7 @@ def _sync_group_members(actor_id: int, group_id: int) -> Dict[str, Any]:
     except Exception as e:
         return {"ok": False, "code": 500, "message": f"Sync fail: {str(e)[:200]}"}
     if participants is None:
-        return {"ok": False, "code": 503,
-                "message": "Sync timeout ho gaya (group bada hai ya MTProto slow hai) — kuch der baad dobara Sync dabayein."}
+        return {"ok": False, "code": 503, "message": "Bot loop reachable nahi — kuch der baad dobara try karein."}
     humans = [p for p in participants
               if isinstance(p, dict) and isinstance(p.get("id"), int) and p["id"] > 0
               and p["id"] != bot_id]
@@ -6874,9 +6650,7 @@ def _sync_group_members(actor_id: int, group_id: int) -> Dict[str, Any]:
                 "source": "mtproto_sync",
             })
             members[key] = entry
-        # Cap raised 1000 -> 20000: the old cap silently dropped ~90% of a
-        # 10k-member group from tag targets ("9997 fetched · 1000 known").
-        record["member_ids"] = existing[-20000:]
+        record["member_ids"] = existing[-1000:]
         dm.audit("group_members_synced", actor_id, str(group_id),
                  f"fetched={len(humans)} added={added} known={len(record['member_ids'])}")
     # Identities into the users directory (display only; never grants roles).
@@ -7690,8 +7464,7 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             # real user too. Uncached, every dashboard poll downloaded EVERY
             # unsynced chat document — pure waste. Cache the scan result.
             cache = self._USERS_SCAN_CACHE
-            scan_ttl = float(os.environ.get("CACHE_TTL_SECONDS", "120") or 120)
-            scan_fresh = (_time.monotonic() - float(cache.get("at") or 0)) < scan_ttl
+            scan_fresh = (_time.monotonic() - float(cache.get("at") or 0)) < 120
             if scan_fresh and isinstance(cache.get("memory"), dict):
                 memory = dict(cache["memory"])
                 extra_users = [dict(u) for u in (cache.get("extra") or [])]
@@ -7865,21 +7638,18 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                 except (TypeError, ValueError):
                     return self._json(400, {"ok": False, "message": "Invalid user_id."})
             needle = term.casefold()
-            # Prefer the in-process chat cache (no Mongo download); fall back
-            # to a projected batch load only for cache misses.
-            if user_filter:
-                keys = [mongo_store.chat_state_key(user_filter)]
-            else:
-                keys = [mongo_store.chat_state_key(uid) for uid in mongo_store.chat_user_ids()][:500]
+            keys = (
+                [mongo_store.chat_state_key(user_filter)] if user_filter
+                else [key for key in mongo_store.state_keys()
+                      if key.startswith(mongo_store.CHAT_KEY_PREFIX)]
+            )[:500]
             hits: List[Dict[str, Any]] = []
             for key in keys:
                 try:
                     user_id = int(str(key).split(":", 1)[1])
                 except (IndexError, TypeError, ValueError):
                     continue
-                record = dm._chat_cache_get(user_id) if hasattr(dm, "_chat_cache_get") else None
-                if not isinstance(record, dict):
-                    record = mongo_store.load_state(key)
+                record = mongo_store.load_state(key)
                 if not isinstance(record, dict):
                     record = dm.load_chat(user_id, "User")
                 messages = self._flatten_chat_record(record)
@@ -8089,12 +7859,6 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             return self._api_chat_search()
         if path == "/api/mongo/overview":
             return self._api_mongo_overview()
-        if path == "/api/netstats":
-            session = self._auth()
-            if not session or session["role"] != "master":
-                return self._json(403, {"ok": False, "message": "Master owner only."})
-            stats = net_meter.snapshot() if net_meter is not None else {}
-            return self._json(200, {"ok": True, "destinations": stats})
         if path == "/api/schedule":
             return self._api_schedule()
         if path == "/api/ai/history":
@@ -8106,8 +7870,7 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
         if path == "/api/activity":
             return self._api_activity()
         if path == "/health":
-            self._json(200, {"status": "ok", "service": "ishani-bot", "uptime_monitor": "uptimerobot",
-                             "bot_loop": "healthy" if _bot_loop_healthy() else "unavailable"})
+            self._json(200, {"status": "ok", "service": "ishani-bot", "uptime_monitor": "uptimerobot"})
             return
         if path == "/api/config":
             session = self._auth()
@@ -8799,12 +8562,9 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                 if group_id not in session["group_ids"]:
                     return self._json(403, {"ok": False, "message": "This group is outside your scope."})
                 key = str(data.get("key") or "").strip().lower()
-                # Keep in sync with DataManager.set_group_details allowlists:
-                # welcome_button_label (business) + welcome_enabled (settings)
-                # were missing here, so Save/toggle 400'd "Setting key not allowed".
-                business_keys = {"name", "join_link", "welcome_message", "welcome_button_label", "notes",
+                business_keys = {"name", "join_link", "welcome_message", "notes",
                                  "goodbye_message", "ai_instructions"}
-                setting_keys = {"bot_muted", "links_allowed", "spam_protection", "active", "group_mode", "welcome_enabled"} | set(GROUP_MODERATION_KEYS)
+                setting_keys = {"bot_muted", "links_allowed", "spam_protection", "active", "group_mode"} | set(GROUP_MODERATION_KEYS)
                 if key not in business_keys | setting_keys:
                     return self._json(400, {"ok": False, "message": "Setting key not allowed."})
                 record = dm.get_group(group_id)
@@ -8866,41 +8626,14 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                     return self._json(400, {"ok": False, "message": "Inline button needs a public http(s) URL."})
                 if not BOT_APP:
                     return self._json(503, {"ok": False, "message": "Bot is not connected; nothing was sent."})
-                job_id = _start_tagall_job(
-                    int(session["user_id"]), group_id, message, button_text, button_url)
-                if not job_id:
-                    return self._json(503, {"ok": False, "message": "Bot loop reachable nahi — kuch der baad dobara try karein."})
-                record_now = dm.get_group(group_id) or {}
-                return self._json(202, {"ok": True, "job_id": job_id, "status": "running",
-                                        "group_id": group_id,
-                                        "known_members": len(_group_tag_targets(record_now)),
-                                        "message": "Tag-all background me chal raha hai — progress poll karein."})
-            except Exception as e:
-                return self._json(500, {"ok": False, "message": str(e)[:300]})
-        if path.startswith("/api/groups/") and path.endswith("/tag-all/status"):
-            try:
-                session = self._auth()
-                if not session:
-                    return self._unauthorized()
-                query = parse_qs(urlparse(self.path).query)
-                job_id = (query.get("job_id") or [""])[0].strip()
-                raw_parts = path.split("/")
-                try:
-                    url_group_id = int(raw_parts[3]) if len(raw_parts) > 3 else None
-                except (TypeError, ValueError):
-                    url_group_id = None
-                if not job_id:
-                    return self._json(400, {"ok": False, "message": "job_id is required."})
-                job = _get_tagall_job(job_id)
-                if not job:
-                    return self._json(404, {"ok": False, "message": "Job nahi mila (expire ho gaya hoga)."})
-                if url_group_id is not None and int(job.get("group_id") or 0) != url_group_id:
-                    return self._json(403, {"ok": False, "message": "This group is outside your scope."})
-                if url_group_id not in session["group_ids"]:
-                    return self._json(403, {"ok": False, "message": "This group is outside your scope."})
-                return self._json(200, {"ok": True, "job": job,
-                                        "tagged": job.get("tagged", 0),
-                                        "status": job.get("status")})
+                result = _run_bot_coro(_broadcast_group_mentions_async(
+                    int(session["user_id"]), group_id, message, button_text, button_url
+                ))
+                if result is None:
+                    return self._json(503, {"ok": False, "message": "Telegram send timed out."})
+                if result.get("message"):
+                    return self._json(400, result)
+                return self._json(200 if result.get("ok") else 207, result)
             except Exception as e:
                 return self._json(500, {"ok": False, "message": str(e)[:300]})
         if path.startswith("/api/groups/") and path.endswith("/sync-members"):
@@ -8945,14 +8678,14 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                     return self._json(400, {"ok": False, "message": "Inline button text must be 1-64 characters."})
                 if not BOT_APP:
                     return self._json(503, {"ok": False, "message": "Bot is not connected; nothing was sent."})
-                job_id = _start_tagall_job(
-                    int(session["user_id"]), group_id, message, button_text, "")
-                if not job_id:
-                    return self._json(503, {"ok": False, "message": "Bot loop reachable nahi — kuch der baad dobara try karein."})
-                return self._json(202, {"ok": True, "job_id": job_id, "status": "running",
-                                        "group_id": group_id,
-                                        "known_members": len(_group_tag_targets(record)),
-                                        "message": "Tag-all background me chal raha hai — progress poll karein."})
+                result = _run_bot_coro(_broadcast_group_mentions_async(
+                    int(session["user_id"]), group_id, message, button_text, ""
+                ))
+                if result is None:
+                    return self._json(503, {"ok": False, "message": "Telegram send timed out."})
+                if result.get("message"):
+                    return self._json(400, result)
+                return self._json(200 if result.get("ok") else 207, result)
             except Exception as e:
                 return self._json(500, {"ok": False, "message": str(e)[:300]})
         if path == "/api/group/action":
@@ -9194,20 +8927,6 @@ async def capture_bot_app(app):
     BOT_LOOP = asyncio.get_running_loop()
 
 
-async def _recapture_loop_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """JobQueue tick (runs on the polling loop): keep BOT_LOOP fresh.
-
-    PTB 22 has no post_start builder hook (calling that builder method crashed
-    startup with AttributeError -> Render "Exited with status 1"). Instead
-    this repeating job re-captures the running loop every 60s, so the
-    dashboard bridge never points at a stale/closed loop.
-    """
-    try:
-        await capture_bot_app(context.application)
-    except Exception:
-        pass
-
-
 async def configure_command_menu(app):
     await app.bot.set_my_commands([
         BotCommand("start", "Start the bot"),
@@ -9264,11 +8983,6 @@ async def post_init(app):
     """Run startup hooks; python-telegram-bot accepts one post_init callback."""
     await capture_bot_app(app)
     await configure_command_menu(app)
-    if net_meter is not None:
-        try:
-            net_meter.log_loop()
-        except Exception:
-            pass
     # Coalescing saver: one background writer for all state keys (bandwidth).
     try:
         if mongo_store.start_saver():
@@ -9342,32 +9056,8 @@ from chat_engine import (
 
 if __name__ == "__main__":
     from telegram.request import HTTPXRequest
-
-    class _MeteredHTTPXRequest(HTTPXRequest):
-        """PTB request wrapper that meters Telegram Bot API bytes (no behaviour change)."""
-
-        async def do_request(self, url, method="POST", request_data=None, **kwargs):
-            if net_meter is not None:
-                try:
-                    n_out = 0
-                    if request_data is not None:
-                        fields = getattr(request_data, "fields", None)
-                        if isinstance(fields, dict):
-                            n_out = len(str(fields).encode("utf-8", "ignore"))
-                    net_meter.record("telegram", bytes_out=n_out)
-                except Exception:
-                    pass
-            result = await super().do_request(url, method=method, request_data=request_data, **kwargs)
-            if net_meter is not None:
-                try:
-                    raw = result[1] if isinstance(result, tuple) and len(result) > 1 else result
-                    n_in = len(raw) if isinstance(raw, (bytes, bytearray)) else len(str(raw or "").encode("utf-8", "ignore"))
-                    net_meter.record("telegram", bytes_in=n_in, calls=0)
-                except Exception:
-                    pass
-            return result
-
-    request = _MeteredHTTPXRequest(
+    
+    request = HTTPXRequest(
         connect_timeout=60,
         read_timeout=60,
         write_timeout=60,
@@ -9440,10 +9130,8 @@ if __name__ == "__main__":
         )
     # One lightweight ticker delivers reminders created by the scheduling tool.
     job_queue.run_repeating(
-        _scheduled_job_ticker, interval=max(30, int(float(os.environ.get("POLL_INTERVAL_SECONDS", "60") or 60))), first=30, name="tool_scheduled_jobs",
+        _scheduled_job_ticker, interval=60, first=30, name="tool_scheduled_jobs",
     )
-    # Keep BOT_LOOP pointing at the real polling loop (see _recapture_loop_tick).
-    job_queue.run_repeating(_recapture_loop_tick, interval=60, first=5, name="loop-recapture")
     
     start_config_web_server()
     print("🚀 Ishani Bot is Live!", flush=True)

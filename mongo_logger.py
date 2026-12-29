@@ -155,12 +155,6 @@ def _insert_batch(documents: List[Dict[str, Any]]) -> None:
         return
     try:
         collection.insert_many(documents, ordered=False)
-        try:
-            import json as _j
-            import net_meter as _nm
-            _nm.record("mongo_chatlog", bytes_out=len(_j.dumps(documents, ensure_ascii=False, default=str).encode("utf-8", "ignore")), calls=1)
-        except Exception:
-            pass
     except Exception as exc:
         print(f"⚠️ Mongo chat log batch failed ({len(documents)} docs): {exc}", flush=True)
 

@@ -83,32 +83,17 @@ def test_sync_reconciles_users_memory_groups():
     def fake_load(key):
         return copy.deepcopy(store.get(key))
 
-    def fake_load_many(keys, projection):
-        return {k: copy.deepcopy(store[k]) for k in keys if k in store}
-
     def fake_save(key, payload):
         saved[key] = copy.deepcopy(payload)
         store[key] = copy.deepcopy(payload)  # later reads in the same sync see it
         return True
 
     originals = (bot.mongo_store.enabled, bot.mongo_store.state_keys,
-                 bot.mongo_store.load_state, bot.mongo_store.save_state,
-                 getattr(bot.mongo_store, "chat_user_ids", None),
-                 getattr(bot.mongo_store, "load_states_for_keys", None))
+                 bot.mongo_store.load_state, bot.mongo_store.save_state)
     bot.mongo_store.enabled = lambda: True
     bot.mongo_store.state_keys = lambda: sorted(store.keys()) + list(saved.keys())
     bot.mongo_store.load_state = fake_load
     bot.mongo_store.save_state = fake_save
-    def fake_chat_ids():
-        import re as _re
-        out = []
-        for k in list(store.keys()) + list(saved.keys()):
-            m = _re.match(r"^chat:(\d+)$", k)
-            if m:
-                out.append(int(m.group(1)))
-        return sorted(set(out))
-    bot.mongo_store.chat_user_ids = fake_chat_ids
-    bot.mongo_store.load_states_for_keys = fake_load_many
     try:
         with tempfile.TemporaryDirectory() as td:
             dm = make_dm(Path(td), {"users": {
@@ -135,13 +120,11 @@ def test_sync_reconciles_users_memory_groups():
             check("titled silent group kept", dm.get_group(-100888) is not None)
     finally:
         (bot.mongo_store.enabled, bot.mongo_store.state_keys,
-         bot.mongo_store.load_state, bot.mongo_store.save_state,
-         bot.mongo_store.chat_user_ids, bot.mongo_store.load_states_for_keys) = originals
+         bot.mongo_store.load_state, bot.mongo_store.save_state) = originals
 
 
 class FakeTelegramBot:
     id = 999
-    username = "IshaniSharmabot"
 
     def __init__(self, status):
         self._status = status
@@ -164,8 +147,6 @@ class FakeTelegramBot:
 def test_refresh_sets_bot_is_admin():
     original_app, original_data = bot.BOT_APP, bot.dm.data
     stub_save = bot.dm.save
-    saved_cache = dict(getattr(bot, "_BOT_IDENTITY_CACHE", {}) or {})
-    bot._BOT_IDENTITY_CACHE.update({"id": None, "username": "", "at": 0.0})
     bot.dm.data = {"users": {}, "groups": {"-1007": {"group_id": -1007, "business": {}, "settings": {}}}}
     bot.dm.save = lambda: None
     try:
@@ -182,7 +163,6 @@ def test_refresh_sets_bot_is_admin():
         check("bot_is_admin false for plain member", stats["bot_is_admin"] is False, stats)
     finally:
         bot.BOT_APP, bot.dm.data, bot.dm.save = original_app, original_data, stub_save
-        bot._BOT_IDENTITY_CACHE.update(saved_cache)
 
 
 def test_broadcast_stats_aggregation():

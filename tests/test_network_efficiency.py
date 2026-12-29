@@ -183,24 +183,6 @@ def test_chat_cache_hits():
         check("cached record intact", r1["user_id"] == 777 and r2["user_id"] == 777)
 
 
-def test_mongo_chat_payload_capped():
-    # Chat docs uploaded to Mongo must be size-capped so per-turn uploads
-    # stay small (the unbounded complete history was the chat egress).
-    import copy as _copy
-    record = {
-        "user_id": 888,
-        "name": "Heavy",
-        "conversations": {"private": {"sections": {"2026-01-01": [
-            {"at": "2026-01-01T00:00:00", "role": "user", "text": "x" * 200}
-            for _ in range(600)
-        ]}}},
-    }
-    capped = _copy.deepcopy(record)
-    bot.DataManager._trim_chat_record(capped, bot.DataManager.MONGO_CHAT_MESSAGES)
-    total = sum(len(v) for e in capped["conversations"].values() for v in (e.get("sections") or {}).values())
-    check("mongo payload capped at 240 msgs", total == 240, total)
-
-
 def test_persona_cached():
     bot._PERSONA_CACHE["data"] = {"master_prompt": "cached prompt", "x": 1}
     bot._PERSONA_CACHE["at"] = bot._time.monotonic()
@@ -216,7 +198,6 @@ def main():
     test_shrink_guard_blocks_empty_over_real()
     test_saver_respects_key_min_interval()
     test_chat_cache_hits()
-    test_mongo_chat_payload_capped()
     test_persona_cached()
     print("ALL NETWORK EFFICIENCY CHECKS PASSED")
 

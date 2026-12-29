@@ -160,9 +160,7 @@ export const api = {
   groupMentionBroadcast: (body: { group_id: number; message: string; button_text: string; button_url: string }) =>
     apiFetch<{ ok: boolean; group_id?: number; known_members?: number; mentioned?: number; batches?: Array<{ ok: boolean; mentions: number; error?: string }>; message?: string }>("/group/mention-broadcast", { method: "POST", body, timeoutMs: 300000 }),
   tagAll: (groupId: string | number, body: { text: string; button_label?: string }) =>
-    apiFetch<{ ok: boolean; job_id?: string; status?: string; group_id?: number; known_members?: number; tagged?: number; mentioned?: number; messages?: number; batches?: Array<{ ok: boolean; mentions?: number; chars?: number; error?: string }>; message?: string }>(`/groups/${groupId}/tag-all`, { method: "POST", body, timeoutMs: 240000 }),
-  tagAllStatus: (groupId: string | number, jobId: string) =>
-    apiFetch<{ ok: boolean; status?: string; tagged?: number; job?: { status?: string; tagged?: number; sent_chunks?: number; failed_chunks?: number; total_chunks?: number; error?: string }; message?: string }>(`/groups/${groupId}/tag-all/status?job_id=${encodeURIComponent(jobId)}`, { method: "GET" }),
+    apiFetch<{ ok: boolean; group_id?: number; known_members?: number; tagged?: number; mentioned?: number; messages?: number; batches?: Array<{ ok: boolean; mentions?: number; chars?: number; error?: string }>; message?: string }>(`/groups/${groupId}/tag-all`, { method: "POST", body, timeoutMs: 240000 }),
   syncMembers: (groupId: string | number) =>
     apiFetch<{ ok: boolean; synced?: number; added?: number; known?: number; message?: string }>(`/groups/${groupId}/sync-members`, { method: "POST", body: {}, timeoutMs: 300000 }),
   saveMtprotoConfig: (body: { api_id: string; api_hash?: string }) =>
