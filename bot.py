@@ -9174,18 +9174,18 @@ async def capture_bot_app(app):
     BOT_LOOP = asyncio.get_running_loop()
 
 
-async def post_start(app):
-    """Re-capture BOT_LOOP on the REAL polling loop.
+async def _recapture_loop_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """JobQueue tick (runs on the polling loop): keep BOT_LOOP fresh.
 
-    post_init runs before PTB starts polling; on some builds the loop
-    captured there is stale/closed by the time handlers run, which made
-    every dashboard bridge call fail with "Bot loop reachable nahi".
-    post_start runs inside the actual polling loop — capture it there too.
+    PTB 22 has no post_start builder hook (calling that builder method crashed
+    startup with AttributeError -> Render "Exited with status 1"). Instead
+    this repeating job re-captures the running loop every 60s, so the
+    dashboard bridge never points at a stale/closed loop.
     """
     try:
-        await capture_bot_app(app)
-    except Exception as e:
-        print(f"⚠️ post_start loop recapture failed: {e}", flush=True)
+        await capture_bot_app(context.application)
+    except Exception:
+        pass
 
 
 async def configure_command_menu(app):
@@ -9354,7 +9354,7 @@ if __name__ == "__main__":
         pool_timeout=60
     )
     
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).request(request).post_init(post_init).post_start(post_start).build()
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).request(request).post_init(post_init).build()
     
     # ===== COMMAND HANDLERS =====
     app.add_handler(CommandHandler("start", start_command))
@@ -9422,6 +9422,8 @@ if __name__ == "__main__":
     job_queue.run_repeating(
         _scheduled_job_ticker, interval=max(30, int(float(os.environ.get("POLL_INTERVAL_SECONDS", "60") or 60))), first=30, name="tool_scheduled_jobs",
     )
+    # Keep BOT_LOOP pointing at the real polling loop (see _recapture_loop_tick).
+    job_queue.run_repeating(_recapture_loop_tick, interval=60, first=5, name="loop-recapture")
     
     start_config_web_server()
     print("🚀 Ishani Bot is Live!", flush=True)

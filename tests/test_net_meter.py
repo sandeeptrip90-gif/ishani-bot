@@ -85,10 +85,21 @@ def test_bot_loop_health_and_fast_fail():
         bot.BOT_APP, bot.BOT_LOOP = original_app, original_loop
 
 
+def test_no_post_start_builder_crash():
+    # Regression: PTB 22 ApplicationBuilder has NO post_start() — the old
+    # code called it and crashed startup (Render: "Exited with status 1").
+    from telegram.ext import ApplicationBuilder
+    check("builder has no post_start (guard)", not hasattr(ApplicationBuilder(), "post_start"))
+    src = Path(ROOT / "bot.py").read_text(encoding="utf-8")
+    check("bot.py never calls .post_start(", ".post_start(" not in src)
+    check("loop recapture tick registered", "_recapture_loop_tick" in src)
+
+
 def main():
     test_counters()
     test_bot_identity_cached()
     test_bot_loop_health_and_fast_fail()
+    test_no_post_start_builder_crash()
     print("ALL NET METER CHECKS PASSED")
 
 
