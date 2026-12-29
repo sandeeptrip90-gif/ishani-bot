@@ -100,17 +100,60 @@ export function GroupMentionsComposer({ groups }: { groups: Group[] }) {
       setError("Pehle group select karein aur message template likhein.");
       return;
     }
-    if (!window.confirm(`Tag all (${knownMembers.length} known) members in ${selectedGroup?.name || groupId}?`)) return;
+    if (!window.confirm(`Tag all (${knownMembers.length} known) members in ${selectedGroup?.name || groupId}? Bade groups me kuch minute lag sakta hai — page band kiye bina progress dekhte rahein.`)) return;
     setBusy(true);
     const response = await api.tagAll(groupId, { text: message.trim(), button_label: buttonLabel.trim() || button_label_default });
-    setBusy(false);
     if (response.error || !response.data?.ok) {
+      setBusy(false);
       setError(response.error || response.data?.message || "Telegram did not complete the send.");
       if (response.data) setTagResult(response.data as TagResult);
       return;
     }
-    setTagResult(response.data as TagResult);
-    setNotice(`Message sent — ${response.data.tagged ?? response.data.mentioned ?? 0} member(s) tagged in ${response.data.messages ?? 0} messages`);
+    const jobId = response.data.job_id;
+    if (!jobId) {
+      // Legacy synchronous path (small groups): already done.
+      setBusy(false);
+      setTagResult(response.data as TagResult);
+      setNotice(`Message sent — ${response.data.tagged ?? response.data.mentioned ?? 0} member(s) tagged in ${response.data.messages ?? 0} messages`);
+      return;
+    }
+    // Background job: poll every 5s until done/error — HTTP never blocks,
+    // so even 10k-member tag-alls complete instead of "send timed out".
+    setNotice(`Tag-all chal raha hai (${response.data.known_members ?? knownMembers.length} members) — progress check ho raha hai…`);
+    let settled = false;
+    const poll = async () => {
+      if (settled) return;
+      const st = await api.tagAllStatus(groupId, jobId);
+      const job = st.data?.job;
+      if (!job) return;
+      const sent = job.sent_chunks ?? 0;
+      const total = job.total_chunks ?? 0;
+      const failed = job.failed_chunks ?? 0;
+      if (job.status === "running") {
+        setNotice(`Tag-all chal raha hai… ${sent}${total ? `/${total}` : ""} chunks bheje${failed ? `, ${failed} failed` : ""}.`);
+        return;
+      }
+      settled = true;
+      setBusy(false);
+      setTagResult({
+        ok: job.status === "done",
+        known_members: response.data?.known_members ?? knownMembers.length,
+        tagged: job.tagged ?? 0,
+        mentioned: job.tagged ?? 0,
+        messages: total,
+        batches: [],
+      } as TagResult);
+      if (job.status === "error") {
+        setError(job.error || "Tag-all fail ho gaya.");
+      } else {
+        setNotice(`Message sent — ${job.tagged ?? 0} member(s) tagged in ${total} messages${failed ? ` (${failed} chunks failed)` : ""}`);
+      }
+    };
+    await poll();
+    const timer = window.setInterval(() => { void poll(); }, 5000);
+    const stopper = window.setInterval(() => {
+      if (settled) { window.clearInterval(timer); window.clearInterval(stopper); }
+    }, 1000);
   };
 
   const syncMembers = async () => {
