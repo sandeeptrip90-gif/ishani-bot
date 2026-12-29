@@ -68,7 +68,8 @@ def test_tagall_background_job_completes():
             loop.run_until_complete(asyncio.sleep(0))
 
         thread_loop = loop
-        bot._BOT_IDENTITY_CACHE.update({"id": 999, "username": "IshaniSharmabot", "at": bot._time.monotonic()})
+        if hasattr(bot, "_BOT_IDENTITY_CACHE"):
+            bot._BOT_IDENTITY_CACHE.update({"id": 999, "username": "IshaniSharmabot", "at": bot._time.monotonic()})
 
         import threading
         def _serve():
@@ -99,7 +100,8 @@ def test_tagall_background_job_completes():
                 pass
             bot.dm, bot.BOT_APP, bot.BOT_LOOP = original_dm, original_app, original_loop
             dm.save = original_save
-            bot._BOT_IDENTITY_CACHE.update({"id": None, "username": "", "at": 0.0})
+            if hasattr(bot, "_BOT_IDENTITY_CACHE"):
+                bot._BOT_IDENTITY_CACHE.update({"id": None, "username": "", "at": 0.0})
 
 
 def main():
