@@ -51,7 +51,8 @@ def test_tagall_background_job_completes():
         dm.save = lambda: None  # no disk writes in test
         bot.dm = dm
         bot.BOT_APP = SimpleNamespace(bot=FakeBot())
-        bot._BOT_IDENTITY_CACHE.update({"id": None, "username": "", "at": 0.0})
+        if hasattr(bot, "_BOT_IDENTITY_CACHE"):
+            bot._BOT_IDENTITY_CACHE.update({"id": None, "username": "", "at": 0.0})
 
         async def runner():
             bot_id, _ = await bot._bot_identity()
