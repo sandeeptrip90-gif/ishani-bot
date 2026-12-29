@@ -8779,9 +8779,12 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                 if group_id not in session["group_ids"]:
                     return self._json(403, {"ok": False, "message": "This group is outside your scope."})
                 key = str(data.get("key") or "").strip().lower()
-                business_keys = {"name", "join_link", "welcome_message", "notes",
+                # Keep in sync with DataManager.set_group_details allowlists:
+                # welcome_button_label (business) + welcome_enabled (settings)
+                # were missing here, so Save/toggle 400'd "Setting key not allowed".
+                business_keys = {"name", "join_link", "welcome_message", "welcome_button_label", "notes",
                                  "goodbye_message", "ai_instructions"}
-                setting_keys = {"bot_muted", "links_allowed", "spam_protection", "active", "group_mode"} | set(GROUP_MODERATION_KEYS)
+                setting_keys = {"bot_muted", "links_allowed", "spam_protection", "active", "group_mode", "welcome_enabled"} | set(GROUP_MODERATION_KEYS)
                 if key not in business_keys | setting_keys:
                     return self._json(400, {"ok": False, "message": "Setting key not allowed."})
                 record = dm.get_group(group_id)
