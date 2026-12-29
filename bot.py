@@ -6471,12 +6471,20 @@ async def _resolve_bot_username() -> str:
 
 
 async def _broadcast_group_mentions_async(actor_id: int, group_id: int, message: str,
-                                          button_text: str, button_url: str) -> Dict[str, Any]:
+                                          button_text: str, button_url: str,
+                                          job_id: Optional[str] = None) -> Dict[str, Any]:
     """Spec tag-all: {mention} template + auto-split + inline button.
 
     Targets: member_ids ∪ known_members ∪ owner/operator, deduped, bot
     excluded. Button URL defaults server-side to the bot deep link when
     the operator leaves it blank.
+
+    Runs as a background job (job_id set): progress is written into the
+    job record after every chunk so the dashboard can poll it. The HTTP
+    call returns immediately (202) — 10k members = ~125 chunks cannot fit
+    in any sane bridge timeout, which was the "Telegram send timed out" bug.
+    Flood waits (RetryAfter) are honoured with a capped retry, and pacing
+    is 0.25s/chunk so large groups don't trip Telegram rate limits.
     """
     record = dm.get_group(group_id) or {}
     if not BOT_APP:
@@ -6495,26 +6503,82 @@ async def _broadcast_group_mentions_async(actor_id: int, group_id: int, message:
             return {"ok": False, "message": "Bot username resolve nahi hua — button URL manually dein."}
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(button_text, url=button_url)]])
     chunks = _tag_all_batches(message, members, group_name)
-    results = []
-    for chunk in chunks:
+
+    def _progress(sent_chunks: int, failed_chunks: int) -> None:
+        if not job_id:
+            return
         try:
-            sent = await BOT_APP.bot.send_message(
-                chat_id=group_id, text=chunk, parse_mode="HTML", reply_markup=keyboard
-            )
-            results.append({"ok": True, "message_id": getattr(sent, "message_id", None),
-                            "chars": len(chunk)})
-        except Exception as e:
-            results.append({"ok": False, "chars": len(chunk), "error": str(e)[:200]})
-        await asyncio.sleep(0.08)
-    sent_ok = sum(1 for item in results if item.get("ok"))
+            jobs = dm.data.setdefault("tagall_jobs", {})
+            job = jobs.get(job_id) if isinstance(jobs, dict) else None
+            if isinstance(job, dict):
+                job["sent_chunks"] = sent_chunks
+                job["failed_chunks"] = failed_chunks
+                job["total_chunks"] = len(chunks)
+                job["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        except Exception:
+            pass
+
+    results = []
+    sent_ok = 0
+    for index, chunk in enumerate(chunks, 1):
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                sent = await BOT_APP.bot.send_message(
+                    chat_id=group_id, text=chunk, parse_mode="HTML", reply_markup=keyboard
+                )
+                results.append({"ok": True, "message_id": getattr(sent, "message_id", None),
+                                "chars": len(chunk)})
+                sent_ok += 1
+                break
+            except Exception as e:
+                err_text = str(e)
+                retry_after = None
+                try:
+                    from telegram.error import RetryAfter as _RetryAfter
+                    if isinstance(e, _RetryAfter):
+                        retry_after = int(getattr(e, "retry_after", 0) or 0)
+                except Exception:
+                    pass
+                if retry_after is None and "retry after" in err_text.lower():
+                    m = re.search(r"retry after\s+(\d+)", err_text, re.IGNORECASE)
+                    if m:
+                        retry_after = int(m.group(1))
+                if retry_after is not None and attempt <= 2 and retry_after <= 120:
+                    await asyncio.sleep(min(retry_after, 120) + 1)
+                    continue
+                results.append({"ok": False, "chars": len(chunk),
+                                "error": (f"FloodWait {retry_after}s" if retry_after else err_text[:200])})
+                break
+        _progress(sent_ok, index - sent_ok)
+        # Pacing: 0.25s keeps large groups under flood limits (was 0.08s,
+        # which tripped RetryAfter on 10k-member groups and stalled).
+        await asyncio.sleep(0.25)
     # Mentions per chunk are reconstructible: success means all targets tagged.
     total_sent = len(members) if sent_ok == len(results) else 0
     dm.audit("group_mentions_broadcast", actor_id, str(group_id),
-             f"tagged={total_sent}/{len(members)} messages={len(results)}")
-    return {"ok": sent_ok == len(results), "group_id": group_id,
-            "known_members": len(members), "tagged": total_sent,
-            "mentioned": total_sent, "messages": len(results),
-            "batches": results, "button_url": button_url}
+             f"tagged={total_sent}/{len(members)} messages={len(results)} ok={sent_ok}")
+    final = {"ok": sent_ok == len(results), "group_id": group_id,
+             "known_members": len(members), "tagged": total_sent,
+             "mentioned": total_sent, "messages": len(results),
+             "batches": results, "button_url": button_url}
+    if job_id:
+        try:
+            jobs = dm.data.setdefault("tagall_jobs", {})
+            job = jobs.get(job_id) if isinstance(jobs, dict) else None
+            if isinstance(job, dict):
+                job.update({
+                    "status": "done" if final["ok"] else "done_with_errors",
+                    "tagged": total_sent, "sent_chunks": sent_ok,
+                    "failed_chunks": len(results) - sent_ok,
+                    "total_chunks": len(chunks),
+                    "updated_at": datetime.now().isoformat(timespec="seconds"),
+                })
+                dm.save()
+        except Exception:
+            pass
+    return final
 
 
 async def _broadcast_users_async(actor_id: int,
@@ -6569,6 +6633,59 @@ def _broadcast_timeout(target_count: int) -> float:
     0.6s/target still timed out the HTTP reply (sends themselves finished
     and were recorded — 86/94 in the live test — but the UI saw a 503)."""
     return max(60.0, min(900.0, 60.0 + 1.2 * max(0, int(target_count or 0))))
+
+
+def _start_tagall_job(actor_id: int, group_id: int, message: str,
+                      button_text: str, button_url: str) -> Optional[str]:
+    """Launch tag-all in the bot loop as a background job. Returns job_id.
+
+    The HTTP handler must never wait for 100+ chunk sends: it creates the
+    job record, schedules the coroutine, and returns 202 immediately.
+    The dashboard polls GET /api/groups/{id}/tag-all/status?job_id=...
+    """
+    if not BOT_APP or not BOT_LOOP:
+        return None
+    job_id = secrets.token_hex(8)
+    jobs = dm.data.setdefault("tagall_jobs", {})
+    if not isinstance(jobs, dict):
+        jobs = dm.data["tagall_jobs"] = {}
+    jobs[job_id] = {
+        "id": job_id, "group_id": int(group_id), "actor_id": int(actor_id),
+        "status": "running", "tagged": 0, "sent_chunks": 0, "failed_chunks": 0,
+        "total_chunks": 0, "created_at": datetime.now().isoformat(timespec="seconds"),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    # Keep only the newest 20 jobs (memory + Mongo doc stay bounded).
+    for old_id in list(jobs.keys())[:-20]:
+        jobs.pop(old_id, None)
+    dm.save()
+
+    async def _run():
+        try:
+            await _broadcast_group_mentions_async(
+                actor_id, group_id, message, button_text, button_url, job_id=job_id)
+        except Exception as e:
+            try:
+                job = (dm.data.get("tagall_jobs") or {}).get(job_id)
+                if isinstance(job, dict):
+                    job["status"] = "error"
+                    job["error"] = str(e)[:300]
+                    job["updated_at"] = datetime.now().isoformat(timespec="seconds")
+                    dm.save()
+            except Exception:
+                pass
+
+    try:
+        asyncio.run_coroutine_threadsafe(_run(), BOT_LOOP)
+    except Exception:
+        return None
+    return job_id
+
+
+def _get_tagall_job(job_id: str) -> Optional[Dict[str, Any]]:
+    jobs = dm.data.get("tagall_jobs") or {}
+    job = jobs.get(job_id) if isinstance(jobs, dict) else None
+    return dict(job) if isinstance(job, dict) else None
 
 
 def _run_bot_coro(coro, timeout: float = 45):
@@ -8697,14 +8814,41 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                     return self._json(400, {"ok": False, "message": "Inline button needs a public http(s) URL."})
                 if not BOT_APP:
                     return self._json(503, {"ok": False, "message": "Bot is not connected; nothing was sent."})
-                result = _run_bot_coro(_broadcast_group_mentions_async(
-                    int(session["user_id"]), group_id, message, button_text, button_url
-                ))
-                if result is None:
-                    return self._json(503, {"ok": False, "message": "Telegram send timed out."})
-                if result.get("message"):
-                    return self._json(400, result)
-                return self._json(200 if result.get("ok") else 207, result)
+                job_id = _start_tagall_job(
+                    int(session["user_id"]), group_id, message, button_text, button_url)
+                if not job_id:
+                    return self._json(503, {"ok": False, "message": "Bot loop reachable nahi — kuch der baad dobara try karein."})
+                record_now = dm.get_group(group_id) or {}
+                return self._json(202, {"ok": True, "job_id": job_id, "status": "running",
+                                        "group_id": group_id,
+                                        "known_members": len(_group_tag_targets(record_now)),
+                                        "message": "Tag-all background me chal raha hai — progress poll karein."})
+            except Exception as e:
+                return self._json(500, {"ok": False, "message": str(e)[:300]})
+        if path.startswith("/api/groups/") and path.endswith("/tag-all/status"):
+            try:
+                session = self._auth()
+                if not session:
+                    return self._unauthorized()
+                query = parse_qs(urlparse(self.path).query)
+                job_id = (query.get("job_id") or [""])[0].strip()
+                raw_parts = path.split("/")
+                try:
+                    url_group_id = int(raw_parts[3]) if len(raw_parts) > 3 else None
+                except (TypeError, ValueError):
+                    url_group_id = None
+                if not job_id:
+                    return self._json(400, {"ok": False, "message": "job_id is required."})
+                job = _get_tagall_job(job_id)
+                if not job:
+                    return self._json(404, {"ok": False, "message": "Job nahi mila (expire ho gaya hoga)."})
+                if url_group_id is not None and int(job.get("group_id") or 0) != url_group_id:
+                    return self._json(403, {"ok": False, "message": "This group is outside your scope."})
+                if url_group_id not in session["group_ids"]:
+                    return self._json(403, {"ok": False, "message": "This group is outside your scope."})
+                return self._json(200, {"ok": True, "job": job,
+                                        "tagged": job.get("tagged", 0),
+                                        "status": job.get("status")})
             except Exception as e:
                 return self._json(500, {"ok": False, "message": str(e)[:300]})
         if path.startswith("/api/groups/") and path.endswith("/sync-members"):
@@ -8749,14 +8893,14 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                     return self._json(400, {"ok": False, "message": "Inline button text must be 1-64 characters."})
                 if not BOT_APP:
                     return self._json(503, {"ok": False, "message": "Bot is not connected; nothing was sent."})
-                result = _run_bot_coro(_broadcast_group_mentions_async(
-                    int(session["user_id"]), group_id, message, button_text, ""
-                ))
-                if result is None:
-                    return self._json(503, {"ok": False, "message": "Telegram send timed out."})
-                if result.get("message"):
-                    return self._json(400, result)
-                return self._json(200 if result.get("ok") else 207, result)
+                job_id = _start_tagall_job(
+                    int(session["user_id"]), group_id, message, button_text, "")
+                if not job_id:
+                    return self._json(503, {"ok": False, "message": "Bot loop reachable nahi — kuch der baad dobara try karein."})
+                return self._json(202, {"ok": True, "job_id": job_id, "status": "running",
+                                        "group_id": group_id,
+                                        "known_members": len(_group_tag_targets(record)),
+                                        "message": "Tag-all background me chal raha hai — progress poll karein."})
             except Exception as e:
                 return self._json(500, {"ok": False, "message": str(e)[:300]})
         if path == "/api/group/action":
