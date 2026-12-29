@@ -59,9 +59,36 @@ def test_bot_identity_cached():
         bot._BOT_IDENTITY_CACHE["id"] = None
 
 
+def test_bot_loop_health_and_fast_fail():
+    import asyncio as _aio
+    original_app, original_loop = bot.BOT_APP, bot.BOT_LOOP
+    try:
+        bot.BOT_APP = None
+        bot.BOT_LOOP = None
+        check("no app => unhealthy", bot._bot_loop_healthy() is False)
+
+        class FakeApp:
+            class bot:
+                id = 999
+        bot.BOT_APP = FakeApp()
+        closed_loop = _aio.new_event_loop()
+        closed_loop.close()
+        bot.BOT_LOOP = closed_loop
+        check("closed loop => unhealthy", bot._bot_loop_healthy() is False)
+
+        async def noop():
+            return 42
+
+        result = bot._run_bot_coro(noop(), timeout=5)
+        check("dead loop fails fast (None, no hang)", result is None)
+    finally:
+        bot.BOT_APP, bot.BOT_LOOP = original_app, original_loop
+
+
 def main():
     test_counters()
     test_bot_identity_cached()
+    test_bot_loop_health_and_fast_fail()
     print("ALL NET METER CHECKS PASSED")
 
 

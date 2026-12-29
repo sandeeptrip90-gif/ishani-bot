@@ -6643,7 +6643,7 @@ def _start_tagall_job(actor_id: int, group_id: int, message: str,
     job record, schedules the coroutine, and returns 202 immediately.
     The dashboard polls GET /api/groups/{id}/tag-all/status?job_id=...
     """
-    if not BOT_APP or not BOT_LOOP:
+    if not BOT_APP or not _bot_loop_healthy():
         return None
     job_id = secrets.token_hex(8)
     jobs = dm.data.setdefault("tagall_jobs", {})
@@ -6688,10 +6688,32 @@ def _get_tagall_job(job_id: str) -> Optional[Dict[str, Any]]:
     return dict(job) if isinstance(job, dict) else None
 
 
+def _bot_loop_healthy() -> bool:
+    """True when BOT_LOOP exists, is running, and accepts callbacks."""
+    loop = BOT_LOOP
+    if not BOT_APP or loop is None:
+        return False
+    try:
+        if loop.is_closed() or not loop.is_running():
+            return False
+    except Exception:
+        return False
+    return True
+
+
 def _run_bot_coro(coro, timeout: float = 45):
-    """Bridge the HTTP thread to the bot's asyncio loop."""
-    if not BOT_APP or not BOT_LOOP:
-        coro.close()
+    """Bridge the HTTP thread to the bot's asyncio loop.
+
+    Fails FAST (no 45s hang) when the loop is dead/stale — e.g. after a
+    restart the captured loop reference can be closed while BOT_APP still
+    points at the old app. Callers get None immediately instead of a
+    misleading long timeout.
+    """
+    if not BOT_APP or not _bot_loop_healthy():
+        try:
+            coro.close()
+        except Exception:
+            pass
         return None
     future = None
     try:
@@ -6779,6 +6801,11 @@ def _sync_group_members(actor_id: int, group_id: int) -> Dict[str, Any]:
     bot_id = None
     if BOT_APP:
         bot_id = getattr(BOT_APP.bot, "id", None)
+    # Fail fast with the REAL reason when the bot loop is dead, instead of
+    # burning the full bridge timeout and blaming "reachable nahi".
+    if not _bot_loop_healthy():
+        return {"ok": False, "code": 503,
+                "message": "Bot loop abhi ready nahi hai (restart ke baad kuch second wait karein) — phir Sync dabayein."}
     try:
         # MTProto fetch of a large group takes longer than the 45s bridge:
         # give sync a 240s budget (frontend allows 300s for this call).
@@ -6795,7 +6822,8 @@ def _sync_group_members(actor_id: int, group_id: int) -> Dict[str, Any]:
     except Exception as e:
         return {"ok": False, "code": 500, "message": f"Sync fail: {str(e)[:200]}"}
     if participants is None:
-        return {"ok": False, "code": 503, "message": "Bot loop reachable nahi — kuch der baad dobara try karein."}
+        return {"ok": False, "code": 503,
+                "message": "Sync timeout ho gaya (group bada hai ya MTProto slow hai) — kuch der baad dobara Sync dabayein."}
     humans = [p for p in participants
               if isinstance(p, dict) and isinstance(p.get("id"), int) and p["id"] > 0
               and p["id"] != bot_id]
@@ -8058,7 +8086,8 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
         if path == "/api/activity":
             return self._api_activity()
         if path == "/health":
-            self._json(200, {"status": "ok", "service": "ishani-bot", "uptime_monitor": "uptimerobot"})
+            self._json(200, {"status": "ok", "service": "ishani-bot", "uptime_monitor": "uptimerobot",
+                             "bot_loop": "healthy" if _bot_loop_healthy() else "unavailable"})
             return
         if path == "/api/config":
             session = self._auth()
@@ -9142,6 +9171,20 @@ async def capture_bot_app(app):
     BOT_LOOP = asyncio.get_running_loop()
 
 
+async def post_start(app):
+    """Re-capture BOT_LOOP on the REAL polling loop.
+
+    post_init runs before PTB starts polling; on some builds the loop
+    captured there is stale/closed by the time handlers run, which made
+    every dashboard bridge call fail with "Bot loop reachable nahi".
+    post_start runs inside the actual polling loop — capture it there too.
+    """
+    try:
+        await capture_bot_app(app)
+    except Exception as e:
+        print(f"⚠️ post_start loop recapture failed: {e}", flush=True)
+
+
 async def configure_command_menu(app):
     await app.bot.set_my_commands([
         BotCommand("start", "Start the bot"),
@@ -9308,7 +9351,7 @@ if __name__ == "__main__":
         pool_timeout=60
     )
     
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).request(request).post_init(post_init).build()
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).request(request).post_init(post_init).post_start(post_start).build()
     
     # ===== COMMAND HANDLERS =====
     app.add_handler(CommandHandler("start", start_command))
