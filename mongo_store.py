@@ -102,9 +102,12 @@ def _get_collection():
             uri,
             # 3s was too tight for Atlas SRV cold connects: a single slow
             # handshake made startup fall back to the stale local mirror.
-            serverSelectionTimeoutMS=10000,
-            connectTimeoutMS=10000,
-            socketTimeoutMS=15000,
+            # Atlas was timing out at 15s socket under load (Render logs),
+            # which stalls the saver and makes the bridge look dead. 30s
+            # absorbs transient Atlas slowness; writes are coalesced anyway.
+            serverSelectionTimeoutMS=15000,
+            connectTimeoutMS=15000,
+            socketTimeoutMS=30000,
             # Bandwidth: compress wire traffic (zlib), keep write ack on so
             # failures surface instead of silently discarding state.
             compressors="zlib",

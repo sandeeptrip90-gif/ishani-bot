@@ -6627,10 +6627,46 @@ def _get_tagall_job(job_id: str) -> Optional[Dict[str, Any]]:
     return dict(job) if isinstance(job, dict) else None
 
 
+def _bot_loop_healthy() -> bool:
+    """True when BOT_LOOP exists, is running, and accepts callbacks."""
+    loop = BOT_LOOP
+    if not BOT_APP or loop is None:
+        return False
+    try:
+        if loop.is_closed() or not loop.is_running():
+            return False
+    except Exception:
+        return False
+    return True
+
+
+async def _recapture_loop_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """JobQueue tick (runs on the polling loop): keep BOT_LOOP fresh.
+
+    PTB 22 has no post_start builder hook (calling that builder method
+    crashed startup -> Render "Exited with status 1"). Instead this
+    repeating job re-captures the running loop every 60s.
+    """
+    try:
+        global BOT_LOOP
+        BOT_LOOP = asyncio.get_running_loop()
+    except Exception:
+        pass
+
+
 def _run_bot_coro(coro, timeout: float = 45):
-    """Bridge the HTTP thread to the bot's asyncio loop."""
-    if not BOT_APP or not BOT_LOOP:
-        coro.close()
+    """Bridge the HTTP thread to the bot's asyncio loop.
+
+    Fails FAST (no 45s hang) when the loop is dead/stale — e.g. after a
+    restart the captured loop reference can be closed while BOT_APP still
+    points at the old app. Callers get None immediately instead of a
+    misleading long timeout.
+    """
+    if not BOT_APP or not _bot_loop_healthy():
+        try:
+            coro.close()
+        except Exception:
+            pass
         return None
     future = None
     try:
@@ -7987,7 +8023,8 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
         if path == "/api/activity":
             return self._api_activity()
         if path == "/health":
-            self._json(200, {"status": "ok", "service": "ishani-bot", "uptime_monitor": "uptimerobot"})
+            self._json(200, {"status": "ok", "service": "ishani-bot", "uptime_monitor": "uptimerobot",
+                             "bot_loop": "healthy" if _bot_loop_healthy() else "unavailable"})
             return
         if path == "/api/config":
             session = self._auth()
@@ -9279,6 +9316,8 @@ if __name__ == "__main__":
     job_queue.run_repeating(
         _scheduled_job_ticker, interval=60, first=30, name="tool_scheduled_jobs",
     )
+    # Keep BOT_LOOP pointing at the real polling loop (see _recapture_loop_tick).
+    job_queue.run_repeating(_recapture_loop_tick, interval=60, first=5, name="loop-recapture")
     
     start_config_web_server()
     print("🚀 Ishani Bot is Live!", flush=True)
