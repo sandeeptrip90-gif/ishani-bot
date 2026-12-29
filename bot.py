@@ -241,6 +241,61 @@ class DataManager:
                 # over a possibly-full stored document.
                 mongo_store.save_state(mongo_store.DATA_JSON_KEY, data)
             return data
+
+    def _mongo_recovery_loop(self) -> None:
+        """Background recovery: if startup fell back to mirror/empty state,
+        keep retrying Mongo until the real state loads, then Mongo-wins.
+
+        This is the fix for "133 started users vanished": on a slow Atlas
+        shard the initial load times out, the panel shows ~201 memory-only
+        users with 0 started, and without this loop it never recovers
+        until a manual restart. Runs until _loaded_from_mongo is True.
+        """
+        attempt = 0
+        while not getattr(self, "_loaded_from_mongo", False):
+            attempt += 1
+            _time.sleep(min(2 ** min(attempt, 5), 30))
+            if not mongo_store.enabled():
+                return
+            try:
+                remote = mongo_store.load_state(mongo_store.DATA_JSON_KEY)
+            except Exception:
+                remote = None
+            if not isinstance(remote, dict):
+                if attempt % 4 == 0:
+                    print(f"🔁 Mongo recovery: still waiting (attempt {attempt})…", flush=True)
+                continue
+            with self._lock:
+                for section in ("users", "groups", "owners"):
+                    current = self.data.get(section)
+                    if not isinstance(current, dict):
+                        continue
+                    target = remote.get(section)
+                    if not isinstance(target, dict):
+                        target = remote[section] = {}
+                    for key, value in current.items():
+                        if key not in target and isinstance(value, dict):
+                            target[key] = value
+                self.data.clear()
+                self.data.update(remote)
+                self._loaded_from_mongo = True
+            try:
+                self.save()
+            except Exception:
+                pass
+            print(f"🔁 Mongo recovery complete on attempt {attempt}: "
+                  f"users={len(self.data.get('users') or {})} "
+                  f"started={sum(1 for u in (self.data.get('users') or {}).values() if isinstance(u, dict) and u.get('started_bot'))}", flush=True)
+            return
+
+    def start_mongo_recovery(self) -> None:
+        if not mongo_store.enabled() or getattr(self, "_loaded_from_mongo", False):
+            return
+        if getattr(self, "_recovery_started", False):
+            return
+        self._recovery_started = True
+        threading.Thread(target=self._mongo_recovery_loop, name="mongo-recovery", daemon=True).start()
+        print("🔁 Mongo recovery thread started (waiting for Atlas state)", flush=True)
     
     @staticmethod
     def _default_data() -> Dict[str, Any]:
@@ -9195,6 +9250,14 @@ async def post_init(app):
     except Exception as e:
         print(f"⚠️ Mongo saver start failed (bot continues): {e}", flush=True)
     mongo_store.seed_all(Path("."))
+    # If startup load fell back to mirror/empty (Atlas slow shard), recover
+    # in background: retry until the real state (e.g. 133 started users)
+    # loads, then Mongo-wins reload. Without this the panel stays on the
+    # mirror state forever ("0 started / 201 never pressed /start").
+    try:
+        dm.start_mongo_recovery()
+    except Exception as e:
+        print(f"⚠️ Mongo recovery start failed: {e}", flush=True)
     backfilled = dm.backfill_started_users()
     if backfilled:
         print(f"👥 Backfilled /start records for {backfilled} existing user(s)", flush=True)
